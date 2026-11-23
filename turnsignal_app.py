@@ -34,6 +34,7 @@
   - 역광·과노출로 램프가 하얗게 날아가면 OFF 로 나올 수 있음
 """
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -50,7 +51,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))   # 모델 가중치는 프로
 # ──────────────────────────────────────────────────────────────
 CFG = dict(
     # 탐지·추적
-    yolo_weights=os.path.join(HERE, 'yolo11n.pt'), conf=0.25, imgsz=1280, classes=[2, 3, 5, 7],  # car, motorcycle, bus, truck
+    yolo_weights=os.path.join(HERE, 'yolo11s.pt'), imgsz=1280, classes=[2, 3, 5, 7],  # car, motorcycle, bus, truck. 신호등도 같은 모델로 탐지
+    conf=0.1,                  # 추적기에 넘기는 차량 탐지 최소 점수 (= ByteTrack 약한 탐지 기준). 0.25 면 약한 탐지로 궤적을 잇는 단계가 꺼짐
+    tracker='bytetrack',
+    tracker_args=dict(match_thresh=0.9, new_track_thresh=0.15, track_high_thresh=0.15),   # 저fps·빠른 이륜차: 프레임 간 박스가 덜 겹쳐도(IoU 0.1) 같은 차로 이음. AI Hub 5fps 표본 검출 15% → 23%
     track_buffer_sec=3.0,
     # 기록 필터
     edge_px=3,                 # 화면 테두리에 닿은 박스 제외 (잘린 박스는 위치가 틀림)
@@ -80,21 +84,20 @@ CFG = dict(
     min_pulses=2, min_pulse_sec=0.1,
     # 신호위반
     light_class=9,             # COCO traffic light
-    light_weights=os.path.join(HERE, 'yolo11s.pt'), light_conf=0.05,   # 신호등은 작아서 별도 모델(s)·낮은 임계값. AI Hub 표본 탐지율 n 54% → s 88%
+    light_cnn=os.path.join(HERE, 'light_cnn.pt'),   # 신호등 색 CNN. 파일이 없으면 HSV 규칙. AI Hub 신호 판정 정답률 HSV 79.8% → CNN 91.5%
+    light_conf=0.05,           # 신호등은 작아서 낮은 임계값. AI Hub 표본 탐지율 n 모델 54% → s 모델 88%
     light_scan_conf=0.02,      # 스캔은 이 값으로 넉넉히 기록하고 판정 때 light_conf 로 거름 (재스캔 없이 조정)
     rl_offset_lamps=14.0,      # 라인 y = 신호등 하단 + 램프 1칸(px) × 이 값 (설치 높이 약 5m ÷ 램프 약 0.38m)
-    rl_margin_px=3,            # 라인 근처 떨림 방지
     rl_min_aspect=2.25,        # 차량 신호등 최소 비율(긴 변÷짧은 변). 보행자 신호등(세로 2구) 제외
     rl_lamp_aspect=1.6,        # 이보다 정사각형에 가까운 박스 = 켜진 램프 하나만 잡힌 것(야간 번짐·낮 원거리). 램프 1칸으로 사용
-    rl_smooth_sec=0.2,         # 신호 판정 다수결 창
+    rl_smooth_sec=0.6,         # 신호 판정 다수결 창 (5fps 에서도 3프레임. AI Hub 신호 정답률 77.2% → 78.0%)
     rl_hold_sec=0.5,           # 신호등이 안 보여도 직전 신호·라인 유지
     rl_line_alpha=0.3,         # 라인 y EMA
-    rl_yellow=False,           # True 면 황색불 통과도 위반
-    # 신호위반 규칙 2 (블랙박스: 내 차가 정지선에 서 있고 옆·앞 차가 빨간불에 출발하는 경우가 대부분)
-    #   빨간불 동안 차가 '멀어짐'(접지점이 위로 + 박스가 작아짐) = 교차로로 진입. 옆으로 지나가는 교차 차량은 크기가 그대로라 제외
-    rl_away=True, rl_away_sec=10.0, rl_away_dy=0.5, rl_away_shrink=0.85,
-    rl_near_lamps=8.0,         # 출발 지점이 신호등 하단 + 램프×이 값 보다 아래(가까움)일 때만. 이미 교차로를 지난 먼 차 제외
-    rl_cross_move=0.3,         # 라인 통과 시 차 자체가 박스 높이×이 값 이상 앞으로 움직였어야 함 (라인만 흔들려 생기는 통과 제외)
+    # 신호위반 판정: 빨간불 동안의 움직임(멀어짐·작아짐·옆이동·라인 대비 위치 등)을 학습 모델로 채점
+    #   AI Hub 신호위반 881클립 + 정상(진로변경) 1375클립, 같은 사건 묶음 단위 5겹 교차검증(신호등 색 CNN 포함): 검출 52%, 다른 차 오탐 12건/100클립, 정상 클립 오탐 2.3%
+    rl_model=os.path.join(HERE, 'rl_model.json'), rl_threshold=0.5,   # 0.6: 검출 40%·다른 차 7건/100클립·정상 클립 1.7%
+    rl_min_red_sec=0.8,        # 이 시간 넘게 빨간불이 겹친 움직임만 (초록불로 바뀐 직후 출발을 신호 판정 지연으로 잘못 잡지 않게)
+    rl_win_sec=12.0, rl_win_step_sec=3.0,   # 긴 궤적은 이 길이 구간으로 나눠 채점 (학습 클립 길이 5~12초)
     rl_min_h_ratio=0.02,       # 화면 높이의 이 비율보다 낮은 박스 제외 (신호등·표지판을 차로 오인한 것)
     # 출력
     clip_post_sec=2.0,
@@ -220,6 +223,52 @@ def classify_light_color(crop, min_ratio=0.03):
     return best if counts[best] >= min_px else 'UNKNOWN'
 
 
+LIGHT_CLASSES = ['RED', 'YELLOW', 'GREEN', 'UNKNOWN']   # UNKNOWN = 꺼짐·신호등 아님(터널 등·후미등·간판)
+
+
+def light_crop(frame, box, size=48):
+    """신호등 박스 주변 15% 여유를 두고 잘라 비율 유지한 채 size×size 로 (빈 곳 검정)"""
+    x1, y1, x2, y2 = box[:4]
+    w, h = x2 - x1, y2 - y1
+    x1, y1 = int(max(0, x1 - .15 * w)), int(max(0, y1 - .15 * h))
+    x2, y2 = int(min(frame.shape[1], x2 + .15 * w)), int(min(frame.shape[0], y2 + .15 * h))
+    out = np.zeros((size, size, 3), np.uint8)
+    c = frame[y1:y2, x1:x2]
+    if c.size == 0:
+        return out
+    k = size / max(c.shape[:2])
+    c = cv2.resize(c, (max(1, round(c.shape[1] * k)), max(1, round(c.shape[0] * k))), interpolation=cv2.INTER_AREA)
+    oy, ox = (size - c.shape[0]) // 2, (size - c.shape[1]) // 2
+    out[oy:oy + c.shape[0], ox:ox + c.shape[1]] = c
+    return out
+
+
+def light_net():
+    """신호등 색 분류 CNN (약 6만 파라미터). 입력 48×48 BGR"""
+    import torch.nn as nn
+
+    def blk(i, o):
+        return [nn.Conv2d(i, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU()]
+    return nn.Sequential(*blk(3, 16), nn.MaxPool2d(2), *blk(16, 32), nn.MaxPool2d(2), *blk(32, 64), nn.MaxPool2d(2),
+                         *blk(64, 64), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(64, len(LIGHT_CLASSES)))
+
+
+class LightClassifier:
+    """학습된 신호등 색 CNN (light_cnn.pt, train_light_cnn.py 로 학습). 없으면 HSV 규칙(classify_light_color)"""
+    def __init__(self, path):
+        import torch
+        self.torch, self.net = torch, light_net()
+        self.net.load_state_dict(torch.load(path, map_location='cpu'))
+        self.net.eval()
+
+    def __call__(self, crops):
+        if not len(crops):
+            return []
+        x = self.torch.from_numpy(np.stack(crops)).permute(0, 3, 1, 2).float() / 255
+        with self.torch.no_grad():
+            return [LIGHT_CLASSES[i] for i in self.net(x).argmax(1).tolist()]
+
+
 def light_aspect(box):
     w, h = box[2] - box[0], box[3] - box[1]
     return max(w, h) / max(min(w, h), 1.0)
@@ -274,15 +323,18 @@ def video_meta(video):
     return meta
 
 
-def _tracker_yaml(buffer, out_dir):
+def _tracker(buffer, cfg=CFG):
     import yaml
     import ultralytics
-    c = yaml.safe_load(open(os.path.join(os.path.dirname(ultralytics.__file__), 'cfg', 'trackers', 'bytetrack.yaml')))
-    c['track_buffer'] = buffer
-    path = os.path.join(out_dir, 'bytetrack_custom.yaml')
-    with open(path, 'w') as f:
-        yaml.safe_dump(c, f)
-    return path
+    from ultralytics.utils import IterableSimpleNamespace
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    name = cfg['tracker']
+    c = yaml.safe_load(open(os.path.join(os.path.dirname(ultralytics.__file__), 'cfg', 'trackers', name + '.yaml')))
+    c.update(track_buffer=buffer, **cfg['tracker_args'])
+    cls = BYTETracker
+    if name == 'ocsort':
+        from ultralytics.trackers.oc_sort import OCSORT as cls
+    return cls(IterableSimpleNamespace(**c))
 
 
 def _device():
@@ -293,15 +345,19 @@ def _device():
 
 
 def scan_video(video, out_dir, cfg=CFG, progress=None):
+    """차량·신호등을 모델 1개로 한 번에 탐지하고 차량만 추적기에 넣음.
+    탐지 임계값(conf)을 추적기의 약한 탐지 기준(track_low_thresh)까지 내려 줘야
+    흐린·가려진 프레임(야간 이륜차 등)에서도 기존 궤적이 이어짐. 새 궤적은 new_track_thresh 이상에서만 시작"""
     from ultralytics import YOLO
     meta = video_meta(video)
     rows, raw, ema, lights = [], [], [], []
     L = R = None
-    results = YOLO(cfg['yolo_weights']).track(
-        source=video, tracker=_tracker_yaml(max(1, int(round(cfg['track_buffer_sec'] * meta['fps']))), out_dir),
-        classes=cfg['classes'], conf=cfg['conf'], imgsz=cfg['imgsz'], device=_device(),
-        persist=True, stream=True, verbose=False)
-    light_model = YOLO(cfg['light_weights'])    # 추적 결과에는 확정된 트랙만 남아 신호등이 빠지므로 따로 탐지
+    tracker = _tracker(max(1, int(round(cfg['track_buffer_sec'] * meta['fps']))), cfg)
+    cnn = LightClassifier(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else None
+    lc = cfg['light_class']
+    results = YOLO(cfg['yolo_weights']).predict(
+        source=video, classes=cfg['classes'] + [lc], conf=min(cfg['conf'], cfg['light_scan_conf']),
+        imgsz=cfg['imgsz'], device=_device(), stream=True, verbose=False)
     a = cfg['lane_alpha']
     for i, r in enumerate(results):
         frame = r.orig_img
@@ -312,14 +368,19 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
         L = L if l is None else (l if L is None else (1 - a) * L + a * l)
         R = R if rr is None else (rr if R is None else (1 - a) * R + a * rr)
         ema.append([*_nan2(L), *_nan2(R)])
-        if r.boxes.id is not None:
-            for tid, cls, box in zip(r.boxes.id.int().tolist(), r.boxes.cls.int().tolist(), r.boxes.xyxy.tolist()):
-                rows.append((i, tid, cls, *box, *amber_sides(frame, box)))
-        lr = light_model.predict(frame, classes=[cfg['light_class']], conf=cfg['light_scan_conf'], imgsz=cfg['imgsz'],
-                                 device=_device(), verbose=False)[0]
-        for box, cf in zip(lr.boxes.xyxy.tolist(), lr.boxes.conf.tolist()):
-            x1, y1, x2, y2 = [max(0, int(round(v))) for v in box]
-            lights.append((i, x1, y1, x2, y2, classify_light_color(frame[y1:y2, x1:x2]), round(cf, 3)))
+        b = r.boxes.cpu().numpy()
+        is_light = b.cls == lc
+        for t in tracker.update(b[~is_light & (b.conf >= cfg['conf'])], frame):
+            box = t[:4].tolist()
+            rows.append((i, int(t[4]), int(t[6]), *box, *amber_sides(frame, box)))
+        lb = [[max(0, int(round(v))) for v in box] for box in b.xyxy[is_light].tolist()]
+        lc_ = b.conf[is_light].tolist()
+        if cnn:                                    # 판정에 쓰는 점수 이상만 CNN (낮은 점수 박스는 기록만)
+            use = [k for k, cf in enumerate(lc_) if cf >= cfg['light_conf']]
+            st = dict(zip(use, cnn([light_crop(frame, lb[k]) for k in use])))
+        for k, ((x1, y1, x2, y2), cf) in enumerate(zip(lb, lc_)):
+            state = st.get(k, 'UNKNOWN') if cnn else classify_light_color(frame[y1:y2, x1:x2])
+            lights.append((i, x1, y1, x2, y2, state, round(cf, 3)))
         if progress and i % 25 == 0:
             progress(min(i / max(meta['n'], 1), 1.0))
     meta['n'] = len(raw)
@@ -551,59 +612,98 @@ def signal_timeline(lights, meta, cfg=CFG):
     return state, box, line
 
 
-def _away_on_red(g, state, box, bad, fps, cfg):
-    """빨간불 동안 차가 교차로 쪽으로 멀어진 첫 프레임 (없으면 None)"""
-    f = g.frame.to_numpy(int)
-    y2, w, h = g.y2.to_numpy(), (g.x2 - g.x1).to_numpy(), (g.y2 - g.y1).to_numpy()
-    red = np.array([state[i] in bad for i in f])
-    win = int(cfg['rl_away_sec'] * fps)
-    for a in np.flatnonzero(red):
-        b0 = box[f[a]]
-        if b0 is None or y2[a] < b0[3] + cfg['rl_near_lamps'] * lamp_size_px(b0[:4]):
-            continue
-        for b in range(a + 1, len(f)):
-            if f[b] - f[a] > win or not red[b]:
-                break
-            if (y2[a] - y2[b]) >= cfg['rl_away_dy'] * h[a] and w[b] <= cfg['rl_away_shrink'] * w[a]:
-                return int(f[b])
-    return None
+RL_FEATURES = ['dur', 'red_frac', 'green_frac', 'h0', 'y0', 'x0', 'dy_all', 'sh_all', 'dx_all', 'big',
+               'dy_red', 'sh_red', 'dx_red', 'away_red', 'dur_red', 'line_frac', 'rel0', 'rel1', 'lamp', 'rel_dy']
+
+
+def _window_feats(g, rl, meta):
+    """궤적 한 구간의 움직임·신호 특징 (프레임 수·fps 와 무관한 비율·초 단위). 반환: (특징 dict, 대표 프레임)"""
+    fps, W, H = meta['fps'], meta['W'], meta['H']
+    state, box, line = rl['state'], rl['box'], rl['line']
+    f = g.frame.to_numpy(int); y2 = g.y2.to_numpy(); h = (g.y2 - g.y1).to_numpy(); w = (g.x2 - g.x1).to_numpy()
+    xc = ((g.x1 + g.x2) / 2).to_numpy()
+    red = np.array([state[i] == 'RED' for i in f])
+    hm, wm = np.median(h), np.median(w)
+    n0 = max(1, int(round(0.6 * fps)))             # 처음 0.6초 (fps 와 무관하게 같은 시간)
+    r = dict(dur=(f[-1] - f[0]) / fps, red_frac=red.mean(), green_frac=np.mean([state[i] == 'GREEN' for i in f]),
+             h0=h[:n0].mean() / H, y0=y2[:n0].mean() / H, x0=abs(xc[:n0].mean() / W - .5),
+             dy_all=(y2[0] - y2[-1]) / hm, sh_all=w[-1] / w[0], dx_all=(xc[-1] - xc[0]) / wm,
+             big=float(g.cls.iloc[0] in (5, 7)), dy_red=0., sh_red=1., dx_red=0., away_red=0., dur_red=0.)
+    ri = np.flatnonzero(red)
+    peak = int(f[ri[len(ri) // 2]]) if len(ri) else int(f[len(f) // 2])
+    if len(ri) >= 2:
+        a, b = ri[0], ri[-1]
+        away = (np.maximum.accumulate(y2[a:b + 1]) - y2[a:b + 1]) / hm     # 빨간불 동안 가장 멀리 간 정도
+        r.update(dy_red=(y2[a] - y2[b]) / h[a], sh_red=w[b] / w[a], dx_red=(xc[b] - xc[a]) / w[a],
+                 away_red=away.max(), dur_red=(f[b] - f[a]) / fps)
+        if away.max() > 0:
+            peak = int(f[a + int(np.argmax(away))])
+    lv = [((y2[k] - line[i]) / lamp_size_px(box[i][:4]), lamp_size_px(box[i][:4]))
+          for k, i in enumerate(f) if box[i] is not None and not np.isnan(line[i])]
+    r.update(line_frac=len(lv) / len(f), rel0=lv[0][0] if lv else 0., rel1=lv[-1][0] if lv else 0.,
+             lamp=np.median([v[1] for v in lv]) / H if lv else 0.)
+    return r, peak
+
+
+def track_features(df, meta, rl, cfg=CFG):
+    """차량 궤적별 신호위반 판정용 특징. 긴 궤적은 rl_win_sec 구간으로 나눠 구간마다 계산 (학습 클립 길이와 맞춤)"""
+    fps, W, H = meta['fps'], meta['W'], meta['H']
+    e = cfg['edge_px']                             # 화면 테두리에 닿은 박스(잘린 차)·아주 작은 박스(신호등·표지판 오인) 제외
+    df = df[(df.x1 > e) & (df.y1 > e) & (df.x2 < W - e) & (df.y2 < H - e)
+            & (df.y2 - df.y1 >= cfg['rl_min_h_ratio'] * H)].sort_values('frame')
+    win, step = int(cfg['rl_win_sec'] * fps), max(1, int(cfg['rl_win_step_sec'] * fps))
+    rows = []
+    for tid, g in df.groupby('id'):
+        f0, f1 = int(g.frame.iloc[0]), int(g.frame.iloc[-1])
+        for s in range(f0, max(f0, f1 - win) + 1, step):
+            gg = g[(g.frame >= s) & (g.frame <= s + win)]
+            if len(gg) < 3:
+                continue
+            r, peak = _window_feats(gg, rl, meta)
+            rows.append(dict(id=int(tid), frame=peak, start=s, end=s + win, cls=int(g.cls.iloc[0]), **r))
+    t = pd.DataFrame(rows)
+    if len(t):   # 같은 시간대 다른 차들 대비 움직임 (내 차가 움직여서 생기는 겉보기 이동 보정)
+        t['rel_dy'] = [r.dy_all - t[(t.start < r.end) & (t.end > r.start)].dy_all.median() for r in t.itertuples()]
+    return t
+
+
+def rl_score(X, model):
+    """그래디언트 부스팅 트리(rl_model.json) 점수 0~1. 학습: train_rl_model.py"""
+    X = np.asarray(X, np.float32)                  # sklearn 트리와 같은 정밀도로 비교
+    raw = np.full(len(X), model["init"])
+    for t in model['trees']:
+        node = np.zeros(len(X), int)
+        for _ in range(model['depth']):
+            leaf = np.array(t['left'])[node] < 0
+            go_left = X[np.arange(len(X)), np.maximum(np.array(t['feature'])[node], 0)] <= np.array(t['threshold'])[node]
+            node = np.where(leaf, node, np.where(go_left, np.array(t['left'])[node], np.array(t['right'])[node]))
+        raw += model['lr'] * np.array(t['value'])[node]
+    return 1 / (1 + np.exp(-raw))
+
+
+_MODEL = {}
 
 
 def red_light_events(df, meta, cfg=CFG):
-    """차량 접지점이 라인 아래(+1) → 위(-1)로 넘는 순간의 신호. 차량당 1회.
-    반환: 통과 기록 전체(violation 열 포함), 프레임별 신호 정보"""
+    """빨간불 동안의 차량 움직임을 학습 모델로 채점 → 차량당 최고 점수 1건.
+    위반 = 점수 ≥ rl_threshold 이고 빨간불이 rl_min_red_sec 넘게 겹침. 반환: 차량별 채점 표(violation 열 포함), 프레임별 신호 정보"""
     fps = meta['fps']
     state, box, line = signal_timeline(meta.get('lights', pd.DataFrame()), meta, cfg)
-    bad = {'RED', 'YELLOW'} if cfg['rl_yellow'] else {'RED'}
-    m = cfg['rl_margin_px']
-    rows = []
-    e = cfg['edge_px']                             # 화면 테두리에 닿은 박스(잘린 차)·아주 작은 박스 제외
-    df = df[(df.x1 > e) & (df.y1 > e) & (df.x2 < meta['W'] - e) & (df.y2 < meta['H'] - e)
-            & (df.y2 - df.y1 >= cfg['rl_min_h_ratio'] * meta['H'])]
-    for tid, g in df.sort_values('frame').groupby('id'):
-        prev, y_below = None, None
-        for r in g.itertuples():
-            y = line[int(r.frame)]
-            side = 0 if np.isnan(y) else 1 if r.y2 > y + m else -1 if r.y2 < y - m else 0
-            if side == 0:
-                continue
-            if side == 1:
-                y_below = r.y2 if y_below is None else max(y_below, r.y2)
-            if prev == 1 and side == -1 and y_below - r.y2 >= cfg['rl_cross_move'] * (r.y2 - r.y1):
-                rows.append(dict(id=int(tid), frame=int(r.frame), sec=round(r.frame / fps, 2), cls=int(r.cls),
-                                 signal=state[int(r.frame)], line_y=round(float(y), 1),
-                                 violation=state[int(r.frame)] in bad, rule='line'))
-                break
-            prev = side
-        else:
-            if cfg['rl_away']:
-                hit = _away_on_red(g, state, box, bad, fps, cfg)
-                if hit is not None:
-                    rows.append(dict(id=int(tid), frame=hit, sec=round(hit / fps, 2), cls=int(g.cls.iloc[0]),
-                                     signal=state[hit], line_y=np.nan, violation=True, rule='away'))
-    ev = pd.DataFrame(rows, columns=['id', 'frame', 'sec', 'cls', 'signal', 'line_y', 'violation', 'rule'])
-    ev['violation'] = ev.violation.astype(bool)    # 빈 표에서도 불리언 인덱싱이 되게
-    return ev, dict(state=state, box=box, line=line)
+    rl = dict(state=state, box=box, line=line)
+    cols = ['id', 'frame', 'sec', 'cls', 'signal', 'line_y', 'score', 'violation', 'rule']
+    t = track_features(df, meta, rl, cfg)
+    if not len(t):
+        return pd.DataFrame(columns=cols).astype({'violation': bool}), rl
+    path = cfg['rl_model']
+    if path not in _MODEL:
+        _MODEL[path] = json.load(open(path))
+    t['score'] = rl_score(t[_MODEL[path]['features']].fillna(0).to_numpy(float), _MODEL[path])
+    t = t.sort_values('score', ascending=False).drop_duplicates('id')
+    t['violation'] = (t.score >= cfg['rl_threshold']) & (t.dur_red > cfg['rl_min_red_sec'])
+    ev = pd.DataFrame(dict(id=t.id, frame=t.frame, sec=(t.frame / fps).round(2), cls=t.cls,
+                           signal=[state[i] for i in t.frame], line_y=[round(float(line[i]), 1) for i in t.frame],
+                           score=t.score.round(3), violation=t.violation.astype(bool), rule='model'))
+    return ev.sort_values('frame').reset_index(drop=True)[cols], rl
 
 
 # ──────────────────────────────────────────────────────────────
@@ -834,8 +934,9 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
     # 스캔(가장 느린 단계) 결과를 저장해 두고, 같은 영상이면 재사용 → 임계값 조정 시 몇 초 만에 재판정
     cache = os.path.join(out_dir, 'scan.pkl')
     key = (os.path.abspath(video), os.path.getsize(video), os.path.basename(cfg['yolo_weights']), cfg['conf'],
-           cfg['imgsz'], cfg['roi_top'], cfg['roi_bot'], cfg['lane_alpha'], os.path.basename(cfg['light_weights']),
-           cfg['light_scan_conf'])
+           cfg['imgsz'], cfg['roi_top'], cfg['roi_bot'], cfg['lane_alpha'], cfg['tracker'], str(cfg['tracker_args']),
+           cfg['light_scan_conf'], cfg['light_conf'],
+           os.path.getmtime(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else 'hsv')
     hit = os.path.exists(cache) and pd.read_pickle(cache)
     if hit and hit[0] == key:
         log('1/3 이전 스캔 결과 재사용 (scan.pkl)')
@@ -855,7 +956,7 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
     if len(ev):
         ev.to_csv(os.path.join(out_dir, 'candidates.csv'), index=False)   # 내 차 이동으로 제외된 것 포함
     rl_all, rl = red_light_events(df, meta, cfg)
-    rl_all.to_csv(os.path.join(out_dir, 'light_crossings.csv'), index=False)   # 라인 통과 전체 (초록불 통과 포함)
+    rl_all.to_csv(os.path.join(out_dir, 'red_light_scores.csv'), index=False)   # 차량별 신호위반 점수 (위반 아닌 차 포함)
     pd.DataFrame(dict(state=rl['state'], line_y=rl['line'])).rename_axis('frame').to_csv(
         os.path.join(out_dir, 'signal.csv'))                                      # 프레임별 신호·라인
     ctx = dict(meta=meta, by_frame={f: g for f, g in d_all.groupby('frame')}, lanes_ema=lanes_ema, vx=vx, ego=ego,
