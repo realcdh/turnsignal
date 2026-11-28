@@ -86,6 +86,7 @@ def main():
     ap.add_argument('--kind', default='진로변경위반', choices=list(VIOL))
     ap.add_argument('--sub', default='', help='세부 유형 폴더만 (예: 적색신호시직진)')
     ap.add_argument('--shard', default='0/1', help='i/n: n개 프로세스로 나눠 돌릴 때 i번째 몫')
+    ap.add_argument('--skip', nargs='*', default=[], help='이 결과 폴더들에 이미 있는 클립은 건너뜀 (새로 받은 클립만)')
     args = ap.parse_args()
 
     clips = sorted(d for d in glob.glob(os.path.join(args.frames, '*', '*', '*'))
@@ -94,6 +95,8 @@ def main():
     clips = [d for d in clips if glob.glob(os.path.join(d, '*.jpg'))]
     if args.limit:
         clips = clips[::max(1, len(clips) // args.limit)][:args.limit]
+    done = {nfc(os.path.basename(x)) for d in args.skip for x in glob.glob(os.path.join(d, 'runs', '*'))}
+    clips = [d for d in clips if nfc(os.path.basename(d)) not in done]
     i, k = map(int, args.shard.split('/'))
     clips = clips[i::k]
     os.makedirs(os.path.join(args.out, 'mp4'), exist_ok=True)

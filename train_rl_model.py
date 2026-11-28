@@ -26,7 +26,8 @@ import turnsignal_app as tp
 
 nf = lambda s: unicodedata.normalize('NFC', s)
 FRAMES = {nf(os.path.basename(x)): x for x in glob.glob('aihub/vs71555*/*/*/*')}
-PARAMS = dict(n_estimators=200, max_depth=3, learning_rate=0.05, subsample=0.8, random_state=0)
+PARAMS = dict(n_estimators=500, max_depth=4, learning_rate=0.03, subsample=0.7, max_features=0.3, min_samples_leaf=20,
+              random_state=0)
 GROUPS = os.path.join(tp.HERE, 'clip_groups.json')
 
 
@@ -107,6 +108,11 @@ def build(dirs, light_states=None):
             meta = dict(meta)
             if light_states is not None and clip in light_states:
                 meta['lights'] = meta['lights'].assign(state=light_states[clip])
+            if 'bg' not in meta:                      # 배경 움직임이 없는 예전 스캔: mp4 에서 계산해 저장
+                meta['bg'] = tp.video_bg(f'{d}/mp4/{clip}.mp4', df, meta['fps'])
+                z = pd.read_pickle(pkl)
+                z[1][3]['bg'] = meta['bg']
+                pd.to_pickle(z, pkl)
             pos, info = clip_info(clip, df)
             clips.append(info)
             rl = dict(zip(['state', 'box', 'line'], tp.signal_timeline(meta.get('lights', pd.DataFrame()), meta)))
@@ -162,7 +168,7 @@ if __name__ == '__main__':
         tr, te = fold != f, fold == f
         p[te] = GradientBoostingClassifier(**PARAMS).fit(X[tr], y[tr]).predict_proba(X[te])[:, 1]
     print(f'묶음 {len(set(grp.values()))}개 (클립 {len(grp)}개)')
-    for th in (0.6, 0.5):
+    for th in (0.6, tp.CFG['rl_threshold']):
         report(a, clips, (p >= th) & gate, f'교차검증 기준 {th}')
     m = GradientBoostingClassifier(**PARAMS).fit(X, y)
     model = export(m)

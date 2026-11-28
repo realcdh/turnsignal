@@ -69,4 +69,17 @@ df = pd.concat([veh(1, 650 - 300 * k, 200 - 120 * k),                        # �
 meta = dict(n=n, fps=10.0, W=1280, H=720, area=(0, 0, 1280, 720), lights=lights)
 ev, _ = tp.red_light_events(df, meta)
 assert set(ev.id) == {1, 2, 3, 4} and set(ev[ev.violation].id) == {1}, ev
+
+# 긴 영상 배경 보정: 30분 내내 앞으로 주행(배율 1.007/기준 프레임)해도 25분 지점 12초 구간 변환이 정확해야 함
+A = np.array([[1.007, 0, 3.], [0, 1.007, 2.], [0, 0, 1]])
+inv = {i: np.linalg.inv(A) for i in range(1, 5 * 60 * 30)}
+f = np.arange(5 * 60 * 25, 5 * 60 * 25 + 61)
+R = tp.bg_relative(f, inv, 1)[-1]
+assert np.allclose(R, np.linalg.matrix_power(np.linalg.inv(A), 60)), R
+
+# 긴 궤적: 마지막 구간이 궤적 끝까지 덮고, 같은 차의 다른 구간은 '다른 차'로 안 셈
+k = np.arange(100)                                            # 5fps 20초
+one = pd.DataFrame(dict(frame=k, id=7, cls=2, x1=600., x2=700., y1=400. - k, y2=480. - k))
+t = tp.track_features(one, dict(n=100, fps=5.0, W=1280, H=720), dict(state=['RED'] * 100, box=[None] * 100, line=np.full(100, np.nan)))
+assert t.end.max() >= 99 and (t.n_o == 0).all(), t[['start', 'end', 'n_o']]
 print('OK')
