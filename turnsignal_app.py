@@ -72,8 +72,10 @@ CFG = dict(
     half_win_sec=2.5,          # 변경 시점 앞뒤로 이만큼 떨어진 구간끼리 비교
     min_half_win_sec=1.0,      # 궤적이 짧으면 위 간격을 이 값까지 줄여서 비교
     level_sec=1.0,             # 비교 구간 길이
-    min_shift=0.8,             # 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭)
-    cross_margin=0.2, cross_min_shift=0.5,   # 경계를 양쪽으로 이만큼 넘고 이만큼 이동했으면 이동량이 작아도 인정
+    min_shift=0.4,             # 후보 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭). 넉넉히 뽑고 아래 학습 모델이 거름
+    cross_margin=0.2, cross_min_shift=0.3,   # 경계를 양쪽으로 이만큼 넘고 이만큼 이동했으면 이동량이 작아도 인정
+    # 후보 채점 모델 (train_lane_model.py). AI Hub 진로변경위반 교차검증(보류셋 제외): 위반차 검출 42% → 60%, 다른 차 이벤트 18 → 9건/100클립
+    lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.5,
     ego_pad_sec=3.0,           # 내 차 차로 변경 전후 이 시간 동안 이벤트 무시
     ego_follow_ratio=0.6,      # 다른 차들이 같은 방향으로 이 비율 이상 같이 움직이면 내 차 이동으로 판단
     # 깜빡이
@@ -619,6 +621,34 @@ def find_events(t, meta, ego, cfg=CFG):
     return ev
 
 
+LANE_FEATURES = ['shift', 'd_before', 'd_after', 'absb', 'absa', 'bw', 'bh', 'y2', 'wgrow', 'ystd', 'dsn', 'xc', 'ego',
+                 'n_o', 'o_follow', 'o_med']
+
+
+def lane_features(ev, t, meta):
+    """차선 변경 후보별 특징: 이동 방향 기준 전후 위치, 박스 크기·높이, 다가옴, 흔들림, 같은 시간대 다른 차들의 이동"""
+    W, H = meta['W'], meta['H']
+    rows = []
+    for _, e in ev.iterrows():
+        sg = np.sign(e['shift'])
+        w = t[(t.id == e.id) & (t.seg == e.seg) & t.frame.between(e.start, e.end)]
+        o = t[(t.id != e.id) & t.frame.between(e.start, e.end)]
+        om = np.array([(g.ds.iloc[-1] - g.ds.iloc[0]) * sg for _, g in o.groupby(['id', 'seg']) if len(g) >= 3])
+        bw = w.x2 - w.x1
+        rows.append(dict(shift=abs(e['shift']), d_before=e.d_before * sg, d_after=e.d_after * sg, absb=abs(e.d_before),
+                         absa=abs(e.d_after), bw=(bw / W).median(), bh=((w.y2 - w.y1) / H).median(), y2=(w.y2 / H).median(),
+                         wgrow=np.log(bw.iloc[-1] / bw.iloc[0]) if len(w) > 1 else 0,
+                         ystd=(w.y2 / H).diff().std() if len(w) > 2 else 0, dsn=(w.d - w.ds).abs().median(),
+                         xc=(((w.x1 + w.x2) / 2 - w.vx) / W).median(), ego=float(e.ego), n_o=len(om),
+                         o_follow=np.mean(om > 0.5 * abs(e['shift'])) if len(om) else 0, o_med=np.median(om) if len(om) else 0))
+    return pd.DataFrame(rows, columns=LANE_FEATURES, index=ev.index)
+
+
+def lane_scores(ev, t, meta, cfg=CFG):
+    m = _model(cfg['lane_model'])
+    return rl_score(lane_features(ev, t, meta)[m['features']].fillna(0).to_numpy(float), m)
+
+
 # ──────────────────────────────────────────────────────────────
 # 깜빡이 판정
 # ──────────────────────────────────────────────────────────────
@@ -847,6 +877,12 @@ def rl_score(X, model):
 _MODEL = {}
 
 
+def _model(path):
+    if path not in _MODEL:
+        _MODEL[path] = json.load(open(path))
+    return _MODEL[path]
+
+
 def red_light_events(df, meta, cfg=CFG):
     """빨간불 동안의 차량 움직임을 학습 모델로 채점 → 차량당 1건 (빨간불 조건을 통과한 구간 중 최고 점수).
     위반 = 점수 ≥ rl_threshold 이고 빨간불이 rl_min_red_sec 넘게 겹침. 반환: 차량별 채점 표(violation 열 포함), 프레임별 신호 정보"""
@@ -857,10 +893,8 @@ def red_light_events(df, meta, cfg=CFG):
     t = track_features(df, meta, rl, cfg)
     if not len(t):
         return pd.DataFrame(columns=cols).astype({'violation': bool}), rl
-    path = cfg['rl_model']
-    if path not in _MODEL:
-        _MODEL[path] = json.load(open(path))
-    t['score'] = rl_score(t[_MODEL[path]['features']].fillna(0).to_numpy(float), _MODEL[path])
+    m = _model(cfg['rl_model'])
+    t['score'] = rl_score(t[m['features']].fillna(0).to_numpy(float), m)
     t['ok'] = t.dur_red > cfg['rl_min_red_sec']    # 빨간불 조건을 먼저 보고, 통과한 구간 중 최고 점수
     t = t.sort_values(['ok', 'score'], ascending=False).drop_duplicates('id')
     t['violation'] = t.ok & (t.score >= cfg['rl_threshold'])
@@ -1115,10 +1149,12 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
     ego = ego_lane_changes(lanes_raw, meta, cfg)
     log('2/3 차선 변경·깜빡이 판정 중')
     ev = find_events(t, meta, ego, cfg)
-    res = judge(df, ev[~ev.ego], meta, cfg) if len(ev) else pd.DataFrame()
+    if len(ev):
+        ev['score'] = lane_scores(ev, t, meta, cfg).round(3)
+    res = judge(df, ev[ev.score >= cfg['lane_threshold']], meta, cfg) if len(ev) else pd.DataFrame()
     d_all.to_csv(os.path.join(out_dir, 'tracks.csv'), index=False)
     if len(ev):
-        ev.to_csv(os.path.join(out_dir, 'candidates.csv'), index=False)   # 내 차 이동으로 제외된 것 포함
+        ev.to_csv(os.path.join(out_dir, 'candidates.csv'), index=False)   # 채점 기준 미달 후보 포함
     rl_all, rl = red_light_events(df, meta, cfg)
     rl_all.to_csv(os.path.join(out_dir, 'red_light_scores.csv'), index=False)   # 차량별 신호위반 점수 (위반 아닌 차 포함)
     pd.DataFrame(dict(state=rl['state'], line_y=rl['line'])).rename_axis('frame').to_csv(

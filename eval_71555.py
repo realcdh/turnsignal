@@ -48,14 +48,14 @@ def iou(a, b):
     return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-9)
 
 
-def gt_track_ids(gt, trk, idx, min_hits=2):
-    """정답 박스와 IoU 0.3 이상으로 min_hits 프레임 이상 겹친 궤적 id (정답 프레임이 그보다 적으면 그 수만큼)"""
+def gt_track_ids(gt, trk, idx, min_hits=2, min_iou=0.3):
+    """정답 박스와 IoU min_iou 이상으로 min_hits 프레임 이상 겹친 궤적 id (정답 프레임이 그보다 적으면 그 수만큼)"""
     n = {}
     for k, boxes in gt.items():
         g = trk[trk.frame == idx.get(k, -1)]
         for b in boxes:
             for r in g.itertuples():
-                if iou(b, (r.x1, r.y1, r.x2, r.y2)) >= 0.3:
+                if iou(b, (r.x1, r.y1, r.x2, r.y2)) >= min_iou:
                     n[int(r.id)] = n.get(int(r.id), 0) + 1
     need = min(min_hits, max(1, len(gt)))
     return {i for i, c in n.items() if c >= need}
