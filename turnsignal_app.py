@@ -70,12 +70,13 @@ CFG = dict(
     max_gap_sec=0.5,           # 이보다 오래 끊기면 궤적 분리
     # 차선 변경
     half_win_sec=2.5,          # 변경 시점 앞뒤로 이만큼 떨어진 구간끼리 비교
-    min_half_win_sec=1.0,      # 궤적이 짧으면 위 간격을 이 값까지 줄여서 비교
-    level_sec=1.0,             # 비교 구간 길이
-    min_shift=0.4,             # 후보 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭). 넉넉히 뽑고 아래 학습 모델이 거름
-    cross_margin=0.2, cross_min_shift=0.3,   # 경계를 양쪽으로 이만큼 넘고 이만큼 이동했으면 이동량이 작아도 인정
-    # 후보 채점 모델 (train_lane_model.py). AI Hub 진로변경위반 교차검증(보류셋 제외): 위반차 검출 42% → 60%, 다른 차 이벤트 18 → 9건/100클립
-    lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.5,
+    min_half_win_sec=0.4,      # 궤적이 짧으면 위 간격을 이 값까지 줄여서 비교 (끼어드는 차는 3초쯤만 보이는 경우가 많음)
+    level_sec=1.0,             # 비교 구간 길이 (짧은 궤적은 궤적 길이의 1/6 까지 줄임)
+    min_shift=0.3,             # 후보 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭). 넉넉히 뽑고 아래 학습 모델이 거름
+    cross_margin=0.2, cross_min_shift=0.2,   # 경계를 양쪽으로 이만큼 넘고 이만큼 이동했으면 이동량이 작아도 인정
+    # 후보 채점 모델 (train_lane_model.py). AI Hub 진로변경위반 교차검증(보류셋 제외), 다른 차 이벤트 9건/100클립 수준에서
+    #   위반차 검출: 규칙 42% → 모델 60% → 짧은 궤적까지 후보(위 0.4초 창) 67%
+    lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.63,
     ego_pad_sec=3.0,           # 내 차 차로 변경 전후 이 시간 동안 이벤트 무시
     ego_follow_ratio=0.6,      # 다른 차들이 같은 방향으로 이 비율 이상 같이 움직이면 내 차 이동으로 판단
     # 깜빡이
@@ -541,12 +542,13 @@ def _in_ego(f, ego):
 # ──────────────────────────────────────────────────────────────
 def find_events(t, meta, ego, cfg=CFG):
     fps = meta['fps']
-    T, Lw = int(cfg['half_win_sec'] * fps), max(2, int(cfg['level_sec'] * fps))
+    T, L0 = int(cfg['half_win_sec'] * fps), max(2, int(cfg['level_sec'] * fps))
     cand = []
     for (tid, seg), g in t.groupby(['id', 'seg']):
         f, ds = g.frame.to_numpy(), g.ds.to_numpy()
         n = len(ds)
-        Tk = min(T, (n - 1) // 2 - Lw)          # 짧은 궤적(짧은 클립·늦게 잡힌 차)은 비교 간격을 줄여서라도 봄
+        Lw = max(2, min(L0, n // 6))             # 짧은 궤적(짧은 클립·늦게 잡힌 차)은 비교 구간·간격을 줄여서라도 봄
+        Tk = min(T, (n - 1) // 2 - Lw)
         if Tk < cfg['min_half_win_sec'] * fps:
             continue
         ks = np.arange(Tk + Lw, n - Tk - Lw)
@@ -602,15 +604,15 @@ def find_events(t, meta, ego, cfg=CFG):
     rw = lambda g: np.minimum(g.x2 - g.x1, cfg['rear_aspect'] * (g.y2 - g.y1)).median()
     follow = []
     for _, e in ev.iterrows():
-        a, b = e.start - Lw, e.end + Lw
+        a, b = e.start - L0, e.end + L0
         me = t[(t.id == e.id) & t.frame.between(a, b)]
         w_ev, px_ev = (me.x2 - me.x1).median(), abs(e['shift']) * rw(me)
         others = t[(t.id != e.id) & t.frame.between(a, b)]
         moved, moved_px = [], []
         for _, g in others.groupby(['id', 'seg']):
-            if g.frame.min() > a + Lw or g.frame.max() < b - Lw:
+            if g.frame.min() > a + L0 or g.frame.max() < b - L0:
                 continue
-            m = (g.ds.iloc[-Lw:].median() - g.ds.iloc[:Lw].median()) * np.sign(e['shift'])
+            m = (g.ds.iloc[-L0:].median() - g.ds.iloc[:L0].median()) * np.sign(e['shift'])
             moved_px.append(m * rw(g))
             if (g.x2 - g.x1).median() >= 0.5 * w_ev:
                 moved.append(m)
