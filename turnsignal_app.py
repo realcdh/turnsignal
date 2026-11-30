@@ -56,6 +56,9 @@ CFG = dict(
     tracker='bytetrack',
     tracker_args=dict(match_thresh=0.9, new_track_thresh=0.15, track_high_thresh=0.15),   # 저fps·빠른 이륜차: 프레임 간 박스가 덜 겹쳐도(IoU 0.1) 같은 차로 이음. AI Hub 5fps 표본 검출 15% → 23%
     track_buffer_sec=3.0,
+    track_match_scale=2.0,     # 짝지을 때 박스를 이 배율로 키워 IoU 계산 (5fps 기준, fps 가 높으면 비례해 1 에 가깝게).
+                               # 5fps 에서 빠른 이륜차는 프레임 사이 박스가 안 겹쳐 궤적이 안 생김. 놓친 이륜차 추적 26% → 52%,
+                               # 신호위반 교차검증 57% → 61% (보류셋 71% 유지, 오탐 감소)
     # 기록 필터
     edge_px=3,                 # 화면 테두리에 닿은 박스 제외 (잘린 박스는 위치가 틀림)
     min_w_ratio=0.035,         # 화면 폭의 3.5% 보다 좁은 (먼) 차 제외 (작으면 d 잡음이 큼)
@@ -75,7 +78,7 @@ CFG = dict(
     min_shift=0.3,             # 후보 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭). 넉넉히 뽑고 아래 학습 모델이 거름
     cross_margin=0.2, cross_min_shift=0.2,   # 경계를 양쪽으로 이만큼 넘고 이만큼 이동했으면 이동량이 작아도 인정
     # 후보 채점 모델 (train_lane_model.py). AI Hub 진로변경위반 교차검증(보류셋 제외), 다른 차 이벤트 9건/100클립 수준에서
-    #   위반차 검출: 규칙 42% → 모델 60% → 짧은 궤적까지 후보(위 0.4초 창) 67%
+    #   위반차 검출: 규칙 42% → 모델 60% → 짧은 궤적까지 후보(위 0.4초 창) 67% → 이륜차 추적 개선 후 68%
     lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.63,
     ego_pad_sec=3.0,           # 내 차 차로 변경 전후 이 시간 동안 이벤트 무시
     ego_follow_ratio=0.6,      # 다른 차들이 같은 방향으로 이 비율 이상 같이 움직이면 내 차 이동으로 판단
@@ -97,8 +100,8 @@ CFG = dict(
     rl_hold_sec=0.5,           # 신호등이 안 보여도 직전 신호·라인 유지
     rl_line_alpha=0.3,         # 라인 y EMA
     # 신호위반 판정: 빨간불 동안의 움직임(멀어짐·작아짐·옆이동·라인 대비 위치 등)을 학습 모델로 채점
-    #   AI Hub 신호위반 2019클립 + 정상(진로변경) 1375클립. 봉인 시험셋(직진 206클립, 학습·기준값 선택에 안 씀): 검출 70%, 다른 차 7대/100클립
-    #   교차검증(봉인 제외): 검출 59%, 다른 차 10대/100클립, 정상 클립 오탐 2.0%
+    #   AI Hub 신호위반 2019클립 + 정상(진로변경) 1375클립. 시험 보류셋(448클립, 학습·기준값 선택에 안 씀): 검출 71%, 다른 차 10대/100클립, 정상 오탐 0/114
+    #   교차검증(보류셋 제외): 검출 61%, 다른 차 10대/100클립, 정상 클립 오탐 1.9%
     rl_model=os.path.join(HERE, 'rl_model.json'), rl_threshold=0.63,   # 봉인 시험셋을 빼고 교차검증에서, 이전 오탐 수준(다른 차 10대/100클립·정상 2%) 안에서 검출 최대
     rl_min_red_sec=0.3,        # 이 시간 넘게 빨간불이 겹친 움직임만
     rl_win_sec=12.0, rl_win_step_sec=3.0,   # 긴 궤적은 이 길이 구간으로 나눠 채점 (학습 클립 길이 5~12초)
@@ -389,7 +392,7 @@ def video_meta(video):
     return meta
 
 
-def _tracker(buffer, cfg=CFG):
+def _tracker(buffer, cfg=CFG, fps=BG_HZ):
     import yaml
     import ultralytics
     from ultralytics.utils import IterableSimpleNamespace
@@ -397,10 +400,29 @@ def _tracker(buffer, cfg=CFG):
     name = cfg['tracker']
     c = yaml.safe_load(open(os.path.join(os.path.dirname(ultralytics.__file__), 'cfg', 'trackers', name + '.yaml')))
     c.update(track_buffer=buffer, **cfg['tracker_args'])
-    cls = BYTETracker
-    if name == 'ocsort':
-        from ultralytics.trackers.oc_sort import OCSORT as cls
-    return cls(IterableSimpleNamespace(**c))
+    t = BYTETracker(IterableSimpleNamespace(**c))
+    k = 1 + (cfg['track_match_scale'] - 1) * min(1.0, BG_HZ / fps)
+    if k > 1:
+        t.get_dists = lambda tracks, dets: _wide_dists(t, tracks, dets, k)
+    return t
+
+
+def _wide_dists(t, tracks, dets, k):
+    """박스를 중심 기준 k 배로 키운 IoU 거리 (+ 점수 반영). 첫 연결·새 궤적 확정 단계에 쓰임"""
+    from ultralytics.trackers.utils import matching
+    if not tracks or not dets:
+        return np.zeros((len(tracks), len(dets)))
+
+    def grow(b):
+        c, h = (b[:, :2] + b[:, 2:]) / 2, (b[:, 2:] - b[:, :2]) / 2 * k
+        return np.hstack([c - h, c + h])
+    A, B = grow(np.array([x.xyxy for x in tracks])), grow(np.array([x.xyxy for x in dets]))
+    iw = np.clip(np.minimum(A[:, None, 2], B[None, :, 2]) - np.maximum(A[:, None, 0], B[None, :, 0]), 0, None)
+    ih = np.clip(np.minimum(A[:, None, 3], B[None, :, 3]) - np.maximum(A[:, None, 1], B[None, :, 1]), 0, None)
+    i = iw * ih
+    area = lambda b: (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    d = 1 - i / (area(A)[:, None] + area(B)[None] - i + 1e-9)
+    return matching.fuse_score(d, dets) if t.args.fuse_score else d
 
 
 def _device():
@@ -418,7 +440,7 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
     meta = video_meta(video)
     rows, raw, ema, lights = [], [], [], []
     L = R = None
-    tracker = _tracker(max(1, int(round(cfg['track_buffer_sec'] * meta['fps']))), cfg)
+    tracker = _tracker(max(1, int(round(cfg['track_buffer_sec'] * meta['fps']))), cfg, meta['fps'])
     bg, step, meta['bg'] = BgMotion(), bg_step(meta['fps']), {}
     cnn = LightClassifier(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else None
     lc = cfg['light_class']
@@ -1134,7 +1156,7 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
     # 스캔(가장 느린 단계) 결과를 저장해 두고, 같은 영상이면 재사용 → 임계값 조정 시 몇 초 만에 재판정
     cache = os.path.join(out_dir, 'scan.pkl')
     key = (os.path.abspath(video), os.path.getsize(video), os.path.basename(cfg['yolo_weights']), cfg['conf'],
-           cfg['imgsz'], cfg['roi_top'], cfg['roi_bot'], cfg['lane_alpha'], cfg['tracker'], str(cfg['tracker_args']),
+           cfg['imgsz'], cfg['roi_top'], cfg['roi_bot'], cfg['lane_alpha'], cfg['tracker'], str(cfg['tracker_args']), cfg['track_match_scale'],
            cfg['light_scan_conf'], cfg['light_conf'],
            os.path.getmtime(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else 'hsv', 'bg1')
     hit = os.path.exists(cache) and pd.read_pickle(cache)
