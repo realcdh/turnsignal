@@ -1,5 +1,6 @@
 import { useReducer } from 'react'
 import { api } from '../api/client'
+import { readActor } from '../hooks/useActor'
 import { STATUS } from '../lib/constants'
 
 const ACTIONS = [
@@ -29,7 +30,7 @@ export default function ActionPanel({ caseData, onChanged }) {
   const submit = async () => {
     dispatch({ type: 'submit' })
     try {
-      const updated = await api.changeStatus(caseData.id, { status: s.target.to, reason: s.reason })
+      const updated = await api.changeStatus(caseData.id, { status: s.target.to, reason: s.reason, actor: readActor() })
       dispatch({ type: 'close' })
       onChanged(updated)
     } catch (e) {

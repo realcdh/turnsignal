@@ -1,4 +1,5 @@
-"""브라우저 E2E 테스트 (백엔드 :8000 + 프론트 :5173 이 떠 있어야 함, 시연 데이터 필요)
+"""브라우저 E2E 테스트 (백엔드 :8000 + 프론트 :5173 이 떠 있어야 함, 새로 만든 시연 데이터 필요)
+10번은 AI 엔진(torch 등)이 없는 환경을 전제로 한다.
   pip install playwright && playwright install chromium
   python tests/e2e.py        # 시스템 Chrome 을 쓰려면 CHROME=/경로 지정
 """
@@ -10,6 +11,7 @@ import os
 OUT = os.environ.get('OUT', '.')   # 스크린샷·임시파일 저장 위치
 BASE = os.environ.get('BASE', 'http://127.0.0.1:5173')
 errors, fails = [], []
+API = re.compile(r'^https?://[^/]+/api/')   # 개발 서버의 src/api/*.js 는 막지 않도록
 
 
 def check(name, cond, extra=''):
@@ -90,9 +92,24 @@ with sync_playwright() as p:
     # 9. 통계
     pg.goto(f'{BASE}/statistics')
     pg.wait_for_selector('.recharts-surface')
-    check('통계 차트 4개', pg.locator('.recharts-wrapper').count() == 4, pg.locator('.recharts-wrapper').count())
+    check('통계 차트 5개', pg.locator('.recharts-wrapper').count() == 5, pg.locator('.recharts-wrapper').count())
     pg.wait_for_timeout(800)
     pg.screenshot(path=f'{OUT}/stats.png', full_page=True)
+    check('통계 히트맵', pg.locator('.heatmap tbody tr').count() > 0)
+    check('통계 시연 데이터 안내', '시연 데이터' in pg.locator('.demo-note').inner_text())
+
+    # 9-1. 통계 필터 → URL, 새로고침 후 유지
+    total = pg.locator('.kpi b').first.inner_text()
+    pg.get_by_label('신호위반').check()
+    pg.wait_for_function("location.search.includes('type=signal_violation')")
+    pg.wait_for_function(f"document.querySelector('.kpi b') && document.querySelector('.kpi b').textContent !== '{total}'")
+    filtered = pg.locator('.kpi b').first.inner_text()
+    pg.reload()
+    pg.wait_for_selector('.kpi b')
+    check('통계 필터 URL 유지', pg.get_by_label('신호위반').is_checked() and pg.locator('.kpi b').first.inner_text() == filtered, f'{total}→{filtered}')
+    pg.goto(f'{BASE}/statistics?region=none')
+    pg.wait_for_selector('.state-box')
+    check('통계 결과 없음 안내', '없습니다' in pg.locator('.state-box').inner_text())
 
     # 10. 업로드 (엔진 없음 → 서버 사유 표시)
     pg.goto(f'{BASE}/upload')
@@ -101,6 +118,66 @@ with sync_playwright() as p:
     pg.get_by_role('button', name='업로드 및 분석 시작').click()
     pg.wait_for_selector('.form-error')
     check('엔진 없음 안내', '엔진' in pg.locator('.form-error').inner_text(), pg.locator('.form-error').inner_text())
+
+    # 11. 시연 표시 · 담당자 이름
+    pg.goto(f'{BASE}/cases?status=pending')
+    pg.wait_for_selector('a.row')
+    check('목록 시연 표시', pg.locator('a.row .demo-badge').count() > 0)
+    pg.get_by_placeholder('이름 입력').fill('홍검토')
+    pg.locator('a.row').first.click()
+    pg.get_by_role('button', name='승인', exact=True).click()
+    pg.locator('.modal .btn.primary').click()
+    pg.wait_for_selector('.modal', state='detached')
+    check('이력에 담당자 이름', '홍검토' in pg.locator('.timeline-list').inner_text())
+    detail = pg.url
+
+    # 12. 영상 로딩 실패
+    ctx = b.new_context()
+    ex = ctx.new_page()
+    ex.on('pageerror', lambda e: errors.append(str(e)))
+    ex.route('**/api/cases/*/clip*', lambda r: r.abort())
+    ex.goto(detail)
+    ex.wait_for_selector('.video-overlay.err')
+    check('영상 실패 안내', '불러오지 못했' in ex.locator('.video-overlay.err').inner_text())
+    check('영상 실패해도 판정 정보 유지', ex.locator('.info').count() == 1)
+    ex.unroute('**/api/cases/*/clip*')
+    ex.get_by_role('button', name='다시 시도').click()
+    ex.wait_for_selector('.video-overlay', state='detached')
+    check('영상 다시 시도 복구', True)
+
+    # 13. 처리 중 서버 끊김 → 모달에 사유, 상태 유지
+    ex.route(API, lambda r: r.abort())
+    ex.get_by_role('button', name='대기로 되돌리기').click()
+    ex.locator('.modal .btn.primary').click()
+    ex.wait_for_selector('.modal .form-error')
+    check('처리 실패 안내', '연결할 수 없' in ex.locator('.modal .form-error').inner_text())
+
+    # 14. 서버 끊김 상태의 목록·통계, 복구
+    for path in ('cases', 'statistics'):
+        ex.goto(f'{BASE}/{path}')
+        ex.wait_for_selector('.state-box.error')
+        check(f'서버 끊김 안내({path})', '연결할 수 없' in ex.locator('.state-box.error').inner_text() and ex.locator('.sidebar').count() == 1)
+    ex.wait_for_function("document.querySelector('.sidebar-foot').textContent.includes('서버 연결 실패')")
+    ex.unroute(API)
+    ex.get_by_role('button', name='다시 시도').click()
+    ex.wait_for_selector('.kpi')
+    check('서버 복구 후 다시 시도', True)
+
+    # 15. 서버 500 / 깨진 응답
+    for name, kw in (('500', dict(status=500, body='x')), ('깨진 JSON', dict(status=200, body='<html>'))):
+        ex.route('**/api/cases?*', (lambda kw: lambda r: r.fulfill(**kw))(kw))
+        ex.goto(f'{BASE}/cases')
+        ex.wait_for_selector('.state-box.error')
+        check(f'{name} 응답 안내', True)
+        ex.unroute('**/api/cases?*')
+
+    # 16. 좁은 화면 가로 넘침 없음
+    ex.set_viewport_size({'width': 390, 'height': 800})
+    ex.goto(f'{BASE}/statistics')
+    ex.wait_for_selector('.heatmap')
+    over = ex.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+    check('모바일 폭 통계 넘침 없음', over <= 1, over)
+    ex.screenshot(path=f'{OUT}/stats_mobile.png', full_page=True)
 
     b.close()
 

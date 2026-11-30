@@ -1,22 +1,47 @@
 import { Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis, Legend } from 'recharts'
 import { api } from '../api/client'
-import { ErrorState, Loading } from '../components/States'
+import FilterPanel from '../components/FilterPanel'
+import Heatmap from '../components/Heatmap'
+import { Empty, ErrorState, Loading } from '../components/States'
 import { useFetch } from '../hooks/useFetch'
+import { useFilterParams } from '../hooks/useFilterParams'
+import { fillDays, fillHours, labelRows, regionWeekdayMatrix } from '../lib/aggregate'
 import { STATUS, TYPES } from '../lib/constants'
 
-// 통계 화면 뼈대. 지금은 서버가 집계한 값을 그대로 차트에 넣는다.
-// (고규민 담당: 필터 연동 / 히트맵 / 집계 유틸은 여기서 확장)
 export default function Statistics() {
-  const { data: s, error, loading, reload } = useFetch(() => api.getStats(), [])
-  if (loading && !s) return <Loading rows={4} />
-  if (error) return <ErrorState error={error} onRetry={reload} />
-
-  const byType = s.by_type.map((r) => ({ name: TYPES[r.type]?.label || r.type, n: r.n, fill: TYPES[r.type]?.color }))
-  const byStatus = s.by_status.map((r) => ({ name: STATUS[r.status]?.label || r.status, n: r.n, fill: STATUS[r.status]?.color }))
+  const [params, update] = useFilterParams()
+  const query = new URLSearchParams(
+    [...params].filter(([k]) => ['type', 'status', 'region', 'days'].includes(k)),
+  ).toString()
+  const { data: s, error, loading, reload } = useFetch(() => api.getStats(query), [query])
+  const filtered = query !== ''
 
   return (
-    <div className="stats">
-      <h2>통계</h2>
+    <div className="list-layout">
+      <FilterPanel params={params} update={update} showSearch={false} showSort={false} />
+      <section className="stats">
+        <div className="list-head">
+          <h2>통계 {s && <small>{s.total.toLocaleString()}건</small>}</h2>
+          {filtered && <button className="link-btn" onClick={() => update({ type: [], status: [], region: [], days: '' })}>전체 초기화</button>}
+        </div>
+        {loading && !s && <Loading rows={4} />}
+        {error && <ErrorState error={error} onRetry={reload} />}
+        {s && s.total === 0 && <Empty title="조건에 맞는 케이스가 없습니다" />}
+        {s && s.total > 0 && <div className={loading ? 'dim' : ''}><Charts s={s} /></div>}
+      </section>
+    </div>
+  )
+}
+
+function Charts({ s }) {
+  const byType = labelRows(s.by_type, 'type', TYPES)
+  const byStatus = labelRows(s.by_status, 'status', STATUS)
+
+  return (
+    <>
+      {s.demo_count > 0 && (
+        <p className="demo-note">이 집계에는 <b>시연 데이터 {s.demo_count.toLocaleString()}건</b>이 포함되어 있습니다. 실제 AI 분석 결과나 실제 발생 현황이 아닙니다.</p>
+      )}
       <div className="kpis">
         <div className="kpi"><span>전체 케이스</span><b>{s.total}</b></div>
         <div className="kpi"><span>처리 완료</span><b>{s.processed}</b></div>
@@ -31,7 +56,7 @@ export default function Statistics() {
             <BarChart data={byType}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
               <XAxis dataKey="name" /><YAxis allowDecimals={false} /><Tooltip />
-              <Bar dataKey="n" name="건수">{byType.map((d) => <Cell key={d.name} fill={d.fill || '#64748b'} />)}</Bar>
+              <Bar isAnimationActive={false} dataKey="n" name="건수">{byType.map((d) => <Cell key={d.name} fill={d.fill || '#64748b'} />)}</Bar>
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -51,10 +76,10 @@ export default function Statistics() {
         <div className="panel wide">
           <h3>일자별 발생 추이</h3>
           <ResponsiveContainer width="100%" height={240}>
-            <LineChart data={s.by_day}>
+            <LineChart data={fillDays(s.by_day)}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
               <XAxis dataKey="day" tickFormatter={(d) => d.slice(5)} /><YAxis allowDecimals={false} /><Tooltip />
-              <Line isAnimationActive={false} type="monotone" dataKey="n" name="건수" stroke="#1d4ed8" strokeWidth={2} dot={false} />
+              <Line isAnimationActive={false} type="linear" dataKey="n" name="건수" stroke="#1d4ed8" strokeWidth={2} dot={false} />
             </LineChart>
           </ResponsiveContainer>
         </div>
@@ -65,11 +90,29 @@ export default function Statistics() {
             <BarChart data={s.by_region}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} />
               <XAxis dataKey="region" /><YAxis allowDecimals={false} /><Tooltip />
-              <Bar dataKey="n" name="건수" fill="#0f766e" />
+              <Bar isAnimationActive={false} dataKey="n" name="건수" fill="#0f766e" />
             </BarChart>
           </ResponsiveContainer>
         </div>
+
+        <div className="panel wide">
+          <h3>시간대별 분포</h3>
+          <ResponsiveContainer width="100%" height={240}>
+            <BarChart data={fillHours(s.by_hour)}>
+              <CartesianGrid strokeDasharray="3 3" vertical={false} />
+              <XAxis dataKey="hour" interval="preserveStartEnd" minTickGap={8} tickFormatter={(h) => `${h}시`} /><YAxis allowDecimals={false} />
+              <Tooltip labelFormatter={(h) => `${h}시`} />
+              <Bar isAnimationActive={false} dataKey="n" name="건수" fill="#1d4ed8" />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className="panel wide">
+          <h3>지역 × 요일</h3>
+          <Heatmap matrix={regionWeekdayMatrix(s.by_region_weekday)} />
+        </div>
       </div>
-    </div>
+      <p className="muted small">업로드로 등록한 케이스의 발생 일시는 위반 시각이 아니라 <b>업로드(분석) 시각</b>이고, 지역은 업로드할 때 고른 값입니다.</p>
+    </>
   )
 }

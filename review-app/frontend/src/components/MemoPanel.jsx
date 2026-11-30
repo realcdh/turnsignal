@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { api } from '../api/client'
+import { readActor } from '../hooks/useActor'
 import { fmtDateTime } from '../lib/format'
 
 export default function MemoPanel({ caseId, memos, onChanged }) {
@@ -13,7 +14,7 @@ export default function MemoPanel({ caseId, memos, onChanged }) {
     setBusy(true)
     setError(null)
     try {
-      onChanged(await api.addMemo(caseId, { body: text }))
+      onChanged(await api.addMemo(caseId, { body: text, actor: readActor() }))
       setText('')
     } catch (err) {
       setError(err.message)

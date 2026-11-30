@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react'
 import { PERIODS, REGIONS, SORTS, STATUS, TYPES } from '../lib/constants'
 
 // 필터 값은 전부 URL 쿼리(searchParams)에 들어 있다. 이 컴포넌트는 값을 읽고 바꾸기만 한다.
-// (통계 화면에서도 같은 컴포넌트를 쓸 수 있도록 상태를 내부에 두지 않음)
-export default function FilterPanel({ params, update }) {
+// (목록·통계 공용. 통계는 검색·정렬을 숨긴다)
+export default function FilterPanel({ params, update, showSearch = true, showSort = true }) {
   const urlQ = params.get('q') || ''
   const [q, setQ] = useState(urlQ)
   useEffect(() => { setQ(urlQ) }, [urlQ])                       // 필터 초기화 등 URL 변경 반영
@@ -22,11 +22,11 @@ export default function FilterPanel({ params, update }) {
 
   return (
     <aside className="filter-panel">
-      <label className="field">
+      {showSearch && <label className="field">
         <span>검색</span>
         <input type="search" placeholder="판정 내용 · 케이스 번호" value={q}
                onChange={(e) => setQ(e.target.value)} />
-      </label>
+      </label>}
 
       <fieldset>
         <legend>위반 유형</legend>
@@ -65,12 +65,12 @@ export default function FilterPanel({ params, update }) {
         </div>
       </fieldset>
 
-      <label className="field">
+      {showSort && <label className="field">
         <span>정렬</span>
         <select value={params.get('sort') || 'priority'} onChange={(e) => update({ sort: e.target.value })}>
           {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
         </select>
-      </label>
+      </label>}
     </aside>
   )
 }

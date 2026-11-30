@@ -16,14 +16,18 @@ export default function Upload() {
 
   const poll = (id) => {
     clearInterval(timer.current)
+    let failures = 0
     timer.current = setInterval(async () => {
       try {
         const v = await api.getVideo(id)
+        failures = 0
+        setError(null)
         setJob(v)
         if (v.status === 'done' || v.status === 'error') clearInterval(timer.current)
       } catch (e) {
-        setError(e.message)
-        clearInterval(timer.current)
+        failures += 1
+        setError(`${e.message} (진행 상태 확인 재시도 ${failures}/5)`)
+        if (failures >= 5) clearInterval(timer.current)
       }
     }, 2000)
   }

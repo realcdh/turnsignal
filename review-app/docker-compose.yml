@@ -1,0 +1,17 @@
+# 화면 + API 를 한 컨테이너로 실행:  docker compose up --build  →  http://localhost:8000
+# 엔진 포함:  WITH_ENGINE=1 SEED_DEMO=0 docker compose -f docker-compose.yml -f docker-compose.engine.yml up --build
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: review-app/Dockerfile
+      args:
+        WITH_ENGINE: ${WITH_ENGINE:-0}
+    ports:
+      - "127.0.0.1:8000:8000"   # 로그인이 없으므로 이 컴퓨터에서만 접속
+    environment:
+      SEED_DEMO: ${SEED_DEMO:-1}
+    volumes:
+      - data:/data
+volumes:
+  data:

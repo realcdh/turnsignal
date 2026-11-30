@@ -23,7 +23,11 @@ async function request(path, options = {}) {
     } catch { /* 본문이 JSON 이 아니면 기본 문구 */ }
     throw new ApiError(msg, res.status)
   }
-  return res.json()
+  try {
+    return await res.json()
+  } catch {
+    throw new ApiError('서버 응답을 읽을 수 없습니다.', res.status)
+  }
 }
 
 const json = (method, body) => ({
@@ -38,7 +42,7 @@ export const api = {
   changeStatus: (id, body) => request(`/cases/${id}/status`, json('PATCH', body)),
   addMemo: (id, body) => request(`/cases/${id}/memos`, json('POST', body)),
   clipUrl: (id, download = false) => `/api/cases/${id}/clip${download ? '?download=true' : ''}`,
-  getStats: () => request('/stats'),
+  getStats: (params = '') => request(`/stats${params ? `?${params}` : ''}`),
   getMeta: () => request('/meta'),
   uploadVideo: (file, region) => {
     const fd = new FormData()

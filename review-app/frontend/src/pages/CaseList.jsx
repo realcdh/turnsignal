@@ -1,30 +1,19 @@
-import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { api } from '../api/client'
 import FilterPanel from '../components/FilterPanel'
-import { ConfidenceBadge, StatusBadge, TypeBadge } from '../components/Badges'
+import { ConfidenceBadge, DemoBadge, StatusBadge, TypeBadge } from '../components/Badges'
 import { Empty, ErrorState, Loading } from '../components/States'
 import { useFetch } from '../hooks/useFetch'
+import { useFilterParams } from '../hooks/useFilterParams'
 import { PERIODS, STATUS, TYPES } from '../lib/constants'
 import { daysAgo, fmtDateTime } from '../lib/format'
 
 const SIZE = 20
 
 export default function CaseList() {
-  const [params, setParams] = useSearchParams()
+  const [params, update] = useFilterParams()
   const location = useLocation()
   const query = params.toString()
-
-  // 필터·정렬·페이지는 전부 URL 쿼리에 저장 → 상세에 갔다 와도 유지되고 링크로 공유 가능
-  const update = (patch) => {
-    const next = new URLSearchParams(params)
-    for (const [k, v] of Object.entries(patch)) {
-      next.delete(k)
-      if (Array.isArray(v)) v.forEach((x) => next.append(k, x))
-      else if (v) next.set(k, v)
-    }
-    if (!('page' in patch)) next.delete('page') // 조건이 바뀌면 1페이지부터
-    setParams(next, { replace: true })
-  }
 
   const { data, error, loading, reload } = useFetch(() => {
     const q = new URLSearchParams(params)
@@ -81,7 +70,7 @@ export default function CaseList() {
                 const stale = c.status === 'pending' && daysAgo(c.occurred_at) >= 7
                 return (
                   <Link key={c.id} to={`/cases/${c.id}`} state={{ search: location.search }} className={`row${stale ? ' stale' : ''}`}>
-                    <span>#{c.id}</span>
+                    <span>#{c.id}{c.is_demo && <DemoBadge />}</span>
                     <span><TypeBadge type={c.type} /></span>
                     <span className="ellipsis">{c.verdict}</span>
                     <span>{fmtDateTime(c.occurred_at)}{stale && <em className="stale-flag">7일+ 대기</em>}</span>

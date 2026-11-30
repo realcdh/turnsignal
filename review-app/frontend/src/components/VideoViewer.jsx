@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { fmtSec } from '../lib/format'
 
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2]
-const FPS = 30 // 프레임 이동은 근사값 (영상별 fps 를 아직 서버에서 받지 않음)
+const DEFAULT_FPS = 30 // 서버가 클립 fps 를 읽지 못했을 때만 사용
 const LOOP_PAD = 2 // 위반 시점 앞뒤 몇 초를 반복 재생할지
 
 /**
@@ -11,7 +11,7 @@ const LOOP_PAD = 2 // 위반 시점 앞뒤 몇 초를 반복 재생할지
  *  - marker: 클립 안에서 AI 가 위반이라고 본 순간(초) → 타임라인에 표시
  *  - 부모에서 key={caseId} 로 감싸 케이스가 바뀌면 상태가 초기화되게 한다
  */
-export default function VideoViewer({ src, downloadSrc, marker }) {
+export default function VideoViewer({ src, downloadSrc, marker, fps }) {
   const ref = useRef(null)
   const [duration, setDuration] = useState(0)
   const [time, setTime] = useState(0)
@@ -30,7 +30,7 @@ export default function VideoViewer({ src, downloadSrc, marker }) {
   const step = (dir) => {
     const v = ref.current
     v.pause()
-    v.currentTime = Math.min(Math.max(0, v.currentTime + dir / FPS), duration || v.duration)
+    v.currentTime = Math.min(Math.max(0, v.currentTime + dir / (fps || DEFAULT_FPS)), duration || v.duration)
   }
   const seek = (e) => {
     if (!duration) return
@@ -77,6 +77,7 @@ export default function VideoViewer({ src, downloadSrc, marker }) {
           <button className="btn small" onClick={() => step(-1)} title="1프레임 뒤로">◀ 1f</button>
           <button className="btn small" onClick={() => step(1)} title="1프레임 앞으로">1f ▶</button>
         </div>
+        <span className="muted small">{fps ? `${Math.round(fps * 100) / 100}fps` : `${DEFAULT_FPS}fps 가정`}</span>
         <div className="btn-group" role="group" aria-label="재생 속도">
           {SPEEDS.map((s) => (
             <button key={s} className={`btn small${speed === s ? ' on' : ''}`} onClick={() => changeSpeed(s)}>{s}x</button>

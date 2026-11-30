@@ -1,7 +1,7 @@
 import { Link, useLocation, useParams } from 'react-router-dom'
 import { api } from '../api/client'
 import ActionPanel from '../components/ActionPanel'
-import { ConfidenceBadge, StatusBadge, TypeBadge } from '../components/Badges'
+import { ConfidenceBadge, DemoBadge, StatusBadge, TypeBadge } from '../components/Badges'
 import HistoryTimeline from '../components/HistoryTimeline'
 import MemoPanel from '../components/MemoPanel'
 import { ErrorState, Loading } from '../components/States'
@@ -24,17 +24,19 @@ export default function CaseDetail() {
       <div className="detail-title">
         <h2>케이스 #{c.id}</h2>
         <TypeBadge type={c.type} /> <StatusBadge status={c.status} />
+        {c.is_demo && <DemoBadge />}
       </div>
+      {c.is_demo && <p className="demo-note">시연 데이터입니다. 영상은 테스트 패턴이고 판정 내용은 실제 AI 분석 결과가 아닙니다.</p>}
 
       <div className="detail-grid">
         <div>
           <VideoViewer key={c.id} src={c.has_clip ? api.clipUrl(c.id) : null}
-                       downloadSrc={api.clipUrl(c.id, true)} marker={c.clip_start} />
+                       downloadSrc={api.clipUrl(c.id, true)} marker={c.clip_start} fps={c.clip_fps} />
         </div>
 
         <div className="detail-side">
           <div className="panel">
-            <h3>AI 판정 정보</h3>
+            <h3>{c.is_demo ? '판정 정보 (시연)' : 'AI 판정 정보'}</h3>
             <dl className="info">
               <dt>판정</dt><dd>{c.verdict}</dd>
               <dt>신뢰도(추정)</dt><dd><ConfidenceBadge value={c.confidence} /></dd>
