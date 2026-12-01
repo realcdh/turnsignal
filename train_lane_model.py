@@ -39,6 +39,10 @@ def clip_cands(pkl):
     return tp.lane_features(ev, t, meta).assign(clip=clip, y=ev.id.isin(ids).astype(int).to_numpy()), info
 
 
+def setcfg(over):
+    tp.CFG.update(over)       # Pool initializer (macOS spawn 은 작업자가 모듈을 새로 import 해서 바깥 변경이 안 넘어감)
+
+
 def report(a, clips, p, th, name):
     pos = clips[clips.has_gt]['clip']
     fl = p >= th
@@ -48,7 +52,10 @@ def report(a, clips, p, th, name):
 
 if __name__ == '__main__':
     dirs = [x for x in sys.argv[1:] if not x.startswith('--')]
-    with Pool(8) as pool:
+    # --set=min_shift=0.2,track_edge_sec=0.2 : 엔진 설정 바꿔 실험
+    over = {k: float(v) for k, v in (x.split('=') for x in R.opt('set').split(','))} if R.opt('set') else {}
+    setcfg(over)
+    with Pool(8, setcfg, (over,)) as pool:
         out = pool.map(clip_cands, sorted(p for d in dirs for p in glob.glob(f'{d}/runs/*/scan.pkl')))
     a = pd.concat([r for r, _ in out if r is not None], ignore_index=True)
     clips = pd.DataFrame([c for _, c in out])
@@ -61,7 +68,8 @@ if __name__ == '__main__':
     for f in range(5):
         p[fold == f] = GradientBoostingClassifier(**PARAMS).fit(X[fold != f], y[fold != f]).predict_proba(X[fold == f])[:, 1]
     print(f'후보 {len(a)}개 (정답 {y.sum()}), 클립 {len(clips)}개, 시험 보류 {len(ch)}개')
-    report(a, clips, p, tp.CFG['lane_threshold'], f'교차검증 기준 {tp.CFG["lane_threshold"]}')
+    for th in sorted({tp.CFG['lane_threshold'], *(float(x) for x in (R.opt('th') or '').split(',') if x)}):
+        report(a, clips, p, th, f'교차검증 기준 {th}')
     m = GradientBoostingClassifier(**PARAMS).fit(X, y)
     if hold:
         if '--final' in sys.argv:

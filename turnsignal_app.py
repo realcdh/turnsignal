@@ -62,6 +62,7 @@ CFG = dict(
     # 기록 필터
     edge_px=3,                 # 화면 테두리에 닿은 박스 제외 (잘린 박스는 위치가 틀림)
     min_w_ratio=0.035,         # 화면 폭의 3.5% 보다 좁은 (먼) 차 제외 (작으면 d 잡음이 큼)
+    track_edge_sec=0.2,        # 궤적 처음·끝 이 시간은 박스가 불안정해 제외 (0.5 → 0.2: 짧게 보이는 차도 후보로)
     max_area_ratio=0.5,        # 화면 절반 이상 박스 제외 (보닛 오탐)
     # 차선 (소실점 추정·내 차 차로 변경 감지용)
     roi_top=0.62, roi_bot=0.93,
@@ -75,10 +76,11 @@ CFG = dict(
     half_win_sec=2.5,          # 변경 시점 앞뒤로 이만큼 떨어진 구간끼리 비교
     min_half_win_sec=0.4,      # 궤적이 짧으면 위 간격을 이 값까지 줄여서 비교 (끼어드는 차는 3초쯤만 보이는 경우가 많음)
     level_sec=1.0,             # 비교 구간 길이 (짧은 궤적은 궤적 길이의 1/6 까지 줄임)
-    min_shift=0.3,             # 후보 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭). 넉넉히 뽑고 아래 학습 모델이 거름
+    min_shift=0.2,             # 후보 최소 횡이동 (차폭 단위, 차로 1개 ≈ 2차폭). 넉넉히 뽑고 아래 학습 모델이 거름
     cross_margin=0.2, cross_min_shift=0.2,   # 경계를 양쪽으로 이만큼 넘고 이만큼 이동했으면 이동량이 작아도 인정
     # 후보 채점 모델 (train_lane_model.py). AI Hub 진로변경위반 교차검증(보류셋 제외), 다른 차 이벤트 9건/100클립 수준에서
     #   위반차 검출: 규칙 42% → 모델 60% → 짧은 궤적까지 후보(위 0.4초 창) 67% → 이륜차 추적 개선 후 68%
+    #   → 후보 문턱 완화(min_shift 0.2, track_edge_sec 0.2) 72% → 궤적 길이 특징 73% (보류셋 66% → 75%)
     lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.63,
     ego_pad_sec=3.0,           # 내 차 차로 변경 전후 이 시간 동안 이벤트 무시
     ego_follow_ratio=0.6,      # 다른 차들이 같은 방향으로 이 비율 이상 같이 움직이면 내 차 이동으로 판단
@@ -513,8 +515,7 @@ def add_lateral(df, vx, meta, cfg=CFG):
     jump = t.groupby('id').d.diff().abs() > cfg['split_jump']
     gap = t.groupby('id').frame.diff() > cfg['max_gap_sec'] * fps
     t['seg'] = (jump | gap).groupby(t.id).cumsum()
-    # 화면에 막 들어오거나 나가는 0.5초는 박스가 불안정 → 제외
-    edge_n = int(0.5 * fps)
+    edge_n = int(cfg['track_edge_sec'] * fps)
     g = t.groupby(['id', 'seg']).frame
     t = t[(t.frame - g.transform('min') >= edge_n) & (g.transform('max') - t.frame >= edge_n)].copy()
     k = max(1, int(round(cfg['smooth_sec'] * fps))) | 1
@@ -646,7 +647,7 @@ def find_events(t, meta, ego, cfg=CFG):
 
 
 LANE_FEATURES = ['shift', 'd_before', 'd_after', 'absb', 'absa', 'bw', 'bh', 'y2', 'wgrow', 'ystd', 'dsn', 'xc', 'ego',
-                 'n_o', 'o_follow', 'o_med']
+                 'n_o', 'o_follow', 'o_med', 'tlen']
 
 
 def lane_features(ev, t, meta):
@@ -655,7 +656,8 @@ def lane_features(ev, t, meta):
     rows = []
     for _, e in ev.iterrows():
         sg = np.sign(e['shift'])
-        w = t[(t.id == e.id) & (t.seg == e.seg) & t.frame.between(e.start, e.end)]
+        tr = t[(t.id == e.id) & (t.seg == e.seg)]
+        w = tr[tr.frame.between(e.start, e.end)]
         o = t[(t.id != e.id) & t.frame.between(e.start, e.end)]
         om = np.array([(g.ds.iloc[-1] - g.ds.iloc[0]) * sg for _, g in o.groupby(['id', 'seg']) if len(g) >= 3])
         bw = w.x2 - w.x1
@@ -664,7 +666,8 @@ def lane_features(ev, t, meta):
                          wgrow=np.log(bw.iloc[-1] / bw.iloc[0]) if len(w) > 1 else 0,
                          ystd=(w.y2 / H).diff().std() if len(w) > 2 else 0, dsn=(w.d - w.ds).abs().median(),
                          xc=(((w.x1 + w.x2) / 2 - w.vx) / W).median(), ego=float(e.ego), n_o=len(om),
-                         o_follow=np.mean(om > 0.5 * abs(e['shift'])) if len(om) else 0, o_med=np.median(om) if len(om) else 0))
+                         o_follow=np.mean(om > 0.5 * abs(e['shift'])) if len(om) else 0, o_med=np.median(om) if len(om) else 0,
+                         tlen=len(tr) / meta['fps']))
     return pd.DataFrame(rows, columns=LANE_FEATURES, index=ev.index)
 
 
