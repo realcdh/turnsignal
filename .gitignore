@@ -11,3 +11,5 @@
 !rl_model.json
 !lane_model.json
 !light_cnn.pt
+!lane_seg.pt
+seg_data/

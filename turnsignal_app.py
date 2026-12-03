@@ -81,7 +81,9 @@ CFG = dict(
     # 후보 채점 모델 (train_lane_model.py). AI Hub 진로변경위반 교차검증(보류셋 제외), 다른 차 이벤트 9건/100클립 수준에서
     #   위반차 검출: 규칙 42% → 모델 60% → 짧은 궤적까지 후보(위 0.4초 창) 67% → 이륜차 추적 개선 후 68%
     #   → 후보 문턱 완화(min_shift 0.2, track_edge_sec 0.2) 72% → 궤적 길이 특징 73% (보류셋 66% → 75%)
-    lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.63,
+    #   → 흰 실선 분할(lane_seg.pt)로 실선을 넘은 궤적도 후보, 궤적 단위 채점 87% (다른 차 궤적 10/100클립, 위반 없는 클립 오신고 8.8% 이하)
+    lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.47,
+    lane_seg=os.path.join(HERE, 'lane_seg.pt'),   # 흰 실선 분할 U-Net (train_lane_seg.py). 파일이 없으면 가로 이동 후보만
     ego_pad_sec=3.0,           # 내 차 차로 변경 전후 이 시간 동안 이벤트 무시
     ego_follow_ratio=0.6,      # 다른 차들이 같은 방향으로 이 비율 이상 같이 움직이면 내 차 이동으로 판단
     # 깜빡이
@@ -278,6 +280,77 @@ class LightClassifier:
             return [LIGHT_CLASSES[i] for i in self.net(x).argmax(1).tolist()]
 
 
+SEG_W, SEG_H = 640, 360        # 실선 분할 입력 크기
+
+
+def solid_net():
+    """흰 실선 분할 U-Net (약 190만 파라미터, train_lane_seg.py 로 학습). 입력 RGB 0~1, 높이·너비 16의 배수"""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    def cb(i, o):
+        return nn.Sequential(nn.Conv2d(i, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(True),
+                             nn.Conv2d(o, o, 3, padding=1, bias=False), nn.BatchNorm2d(o), nn.ReLU(True))
+
+    class UNet(nn.Module):
+        def __init__(s, ch=(16, 32, 64, 128, 256)):
+            super().__init__()
+            s.enc = nn.ModuleList([cb(3 if i == 0 else ch[i - 1], c) for i, c in enumerate(ch)])
+            s.up = nn.ModuleList([nn.ConvTranspose2d(ch[i + 1], ch[i], 2, 2) for i in range(len(ch) - 1)])
+            s.dec = nn.ModuleList([cb(ch[i] * 2, ch[i]) for i in range(len(ch) - 1)])
+            s.out = nn.Conv2d(ch[0], 1, 1)
+            s.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+            s.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+        def forward(s, x):
+            x, f = (x - s.mean) / s.std, []
+            for i, e in enumerate(s.enc):
+                x = e(x if i == 0 else F.max_pool2d(x, 2))
+                f.append(x)
+            for i in reversed(range(len(s.up))):
+                x = s.dec[i](torch.cat([s.up[i](x), f[i]], 1))
+            return s.out(x)
+    return UNet()
+
+
+def seg_input(frame):
+    """BGR 원본 → 분할 입력 (SEG_H×SEG_W RGB uint8, 아래로 8px 복제 패딩해 높이 368 = 16의 배수)"""
+    im = cv2.resize(frame, (SEG_W, SEG_H), interpolation=cv2.INTER_AREA)[:, :, ::-1]
+    return np.pad(im, ((0, (-SEG_H) % 16), (0, 0), (0, 0)), mode='edge')
+
+
+def mask_lines(prob, W, H, thr=0.5, min_area=150):
+    """분할 확률 → 실선 폴리라인 목록 (원본 해상도 좌표). 연결 요소마다 4px 간격 행의 가운데 x"""
+    n, lab, st, _ = cv2.connectedComponentsWithStats((prob > thr).astype(np.uint8), connectivity=8)
+    out = []
+    for c in range(1, n):
+        y0, h = st[c, cv2.CC_STAT_TOP], st[c, cv2.CC_STAT_HEIGHT]
+        if st[c, cv2.CC_STAT_AREA] < min_area or (h < 6 and st[c, cv2.CC_STAT_WIDTH] < 12):
+            continue
+        pts = [(np.median(xs), y) for y in range(y0, y0 + h, 4) for xs in [np.flatnonzero(lab[y] == c)] if len(xs)]
+        if len(pts) >= 2:
+            out.append(np.array(pts, float) * [W / SEG_W, H / SEG_H])
+    return out
+
+
+class SolidSeg:
+    """프레임 묶음 → 프레임별 실선 폴리라인"""
+    def __init__(self, path):
+        import torch
+        self.torch, self.dev, self.net = torch, _device(), solid_net()
+        self.net.load_state_dict(torch.load(path, map_location='cpu'))
+        self.net.to(self.dev).eval()
+
+    def __call__(self, frames, W, H):
+        if not len(frames):
+            return []
+        x = self.torch.from_numpy(np.stack([seg_input(f) for f in frames])).to(self.dev).permute(0, 3, 1, 2).float() / 255
+        with self.torch.no_grad():
+            p = self.torch.sigmoid(self.net(x))[:, 0, :SEG_H].cpu().numpy()
+        return [mask_lines(q, W, H) for q in p]
+
+
 def light_aspect(box):
     w, h = box[2] - box[0], box[3] - box[1]
     return max(w, h) / max(min(w, h), 1.0)
@@ -445,6 +518,8 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
     tracker = _tracker(max(1, int(round(cfg['track_buffer_sec'] * meta['fps']))), cfg, meta['fps'])
     bg, step, meta['bg'] = BgMotion(), bg_step(meta['fps']), {}
     cnn = LightClassifier(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else None
+    seg = SolidSeg(cfg['lane_seg']) if cfg['lane_seg'] and os.path.exists(cfg['lane_seg']) else None
+    meta['solid'], seg_buf = {}, []
     lc = cfg['light_class']
     results = YOLO(cfg['yolo_weights']).predict(
         source=video, classes=cfg['classes'] + [lc], conf=min(cfg['conf'], cfg['light_scan_conf']),
@@ -467,6 +542,11 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
             rows.append((i, int(t[4]), int(t[6]), *box, *amber_sides(frame, box)))
         if i % step == 0:
             meta['bg'][i] = bg.update(frame, [r_[3:7] for r_ in rows[n_row:]])
+            if seg:                                # 실선 분할도 5Hz 로 (학습 영상과 같은 간격), 16장씩 묶어 실행
+                seg_buf.append((i, frame))
+                if len(seg_buf) == 16:
+                    meta['solid'].update(zip([k for k, _ in seg_buf], seg([f for _, f in seg_buf], meta['W'], meta['H'])))
+                    seg_buf = []
         lb = [[max(0, int(round(v))) for v in box] for box in b.xyxy[is_light].tolist()]
         lc_ = b.conf[is_light].tolist()
         if cnn:                                    # 판정에 쓰는 점수 이상만 CNN (낮은 점수 박스는 기록만)
@@ -477,6 +557,8 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
             lights.append((i, x1, y1, x2, y2, state, round(cf, 3)))
         if progress and i % 25 == 0:
             progress(min(i / max(meta['n'], 1), 1.0))
+    if seg and seg_buf:
+        meta['solid'].update(zip([k for k, _ in seg_buf], seg([f for _, f in seg_buf], meta['W'], meta['H'])))
     meta['n'] = len(raw)
     df = pd.DataFrame(rows, columns=['frame', 'id', 'cls', 'x1', 'y1', 'x2', 'y2', 'L', 'R'])
     meta['lights'] = pd.DataFrame(lights, columns=['frame', 'x1', 'y1', 'x2', 'y2', 'state', 'conf'])
@@ -671,9 +753,119 @@ def lane_features(ev, t, meta):
     return pd.DataFrame(rows, columns=LANE_FEATURES, index=ev.index)
 
 
-def lane_scores(ev, t, meta, cfg=CFG):
+def _signed_dx(px, py, p):
+    """점의 폴리라인 대비 가로 부호 거리(px, 오른쪽 +). 선의 y 범위 밖은 끝 선분을 80px 까지 연장, 그 밖은 nan"""
+    o = np.argsort(p[:, 1])
+    ys, xs = p[o, 1], p[o, 0]
+    if ys[-1] - ys[0] < 8 or py < ys[0] - 80 or py > ys[-1] + 80:
+        return np.nan
+    if py < ys[0]:
+        x = xs[0] + (xs[1] - xs[0]) / max(ys[1] - ys[0], 1e-6) * (py - ys[0]) if ys[1] > ys[0] else xs[0]
+    elif py > ys[-1]:
+        x = xs[-1] + (xs[-1] - xs[-2]) / max(ys[-1] - ys[-2], 1e-6) * (py - ys[-1]) if ys[-1] > ys[-2] else xs[-1]
+    else:
+        x = np.interp(py, ys, xs)
+    return px - x
+
+
+SOLID_FEATURES = ['has_x', 'n_x', 'x_q', 'x_nb', 'x_na', 'x_db', 'x_da', 's_min', 's_0', 's_1', 's_rng', 's_net', 's_frac',
+                  'flip', 'slope', 'bw', 'bh', 'y2', 'bwx', 'y2x', 'tlen', 'wgrow', 'xc', 'cls', 'in_t', 'd_rng', 'd_net',
+                  'n_lines']
+
+
+def solid_tracks(d_all, t, meta):
+    """궤적별 실선 특징: 차 뒷면 가운데와 가장 가까운 흰 실선 사이 가로 거리(차폭 단위)가 부호를 바꾸면 실선을 넘은 것.
+    5Hz 로 솎은 프레임에서 계산 (학습 영상과 같은 간격). cross_frame·cross_dir = 가장 뚜렷한 교차"""
+    W, H, S = meta['W'], meta['H'], meta.get('solid', {})
+    step = bg_step(meta['fps'])
+    d = d_all[(d_all.frame % step == 0) & (d_all.x1 > 3) & (d_all.x2 < W - 3) & (d_all.y2 < H - 3)
+              & ((d_all.x2 - d_all.x1) >= 0.015 * W)].sort_values(['id', 'frame'])
+    rows = []
+    for tid, g in d.groupby('id'):
+        if len(g) < 4:
+            continue
+        fr, w, h, y2 = g.frame.to_numpy(), (g.x2 - g.x1).to_numpy(), (g.y2 - g.y1).to_numpy(), g.y2.to_numpy()
+        wr = np.minimum(w, 1.25 * h)
+        xr = np.where((g.x1 + g.x2).to_numpy() / 2 < g.vx.to_numpy(), g.x2.to_numpy() - wr / 2, g.x1.to_numpy() + wr / 2)
+        s, slope = np.full(len(g), np.nan), np.full(len(g), np.nan)
+        for i in range(len(g)):
+            best = None
+            for p in S.get(fr[i], []):
+                v = _signed_dx(xr[i], y2[i], p)
+                if np.isfinite(v) and (best is None or abs(v) < abs(best[0])):
+                    best = (v, abs(p[-1, 0] - p[0, 0]) / max(abs(p[-1, 1] - p[0, 1]), 1))
+            if best:
+                s[i], slope[i] = best[0] / wr[i], best[1]
+        ok = np.isfinite(s)
+        tt = t[t.id == tid]
+        r = dict(id=int(tid), bw=np.median(w) / W, bh=np.median(h) / H, y2=np.median(y2) / H, tlen=len(g) * step / meta['fps'],
+                 wgrow=np.log(w[-1] / w[0]), xc=np.median((g.x1 + g.x2) / 2 - g.vx) / W, cls=float(g.cls.iloc[0]),
+                 in_t=float(len(tt) > 0), d_rng=np.ptp(tt.ds) if len(tt) else 0,
+                 d_net=abs(tt.ds.iloc[-1] - tt.ds.iloc[0]) if len(tt) else 0, s_frac=ok.mean(),
+                 n_lines=np.mean([len(S.get(f, [])) for f in fr]), cross_frame=-1, cross_dir='')
+        k = len(g) // 2
+        if ok.sum() < 4:                           # 실선 거리를 못 구해도 궤적은 남김 (가로 이동 후보로 채점)
+            rows.append(dict(r, has_x=0.0, n_x=0, x_q=0, x_nb=0, x_na=0, x_db=0, x_da=0, flip=0.0, bwx=w[k] / W, y2x=y2[k] / H))
+            continue
+        ii = np.flatnonzero(ok)
+        sm = pd.Series(s[ii]).rolling(3, center=True, min_periods=1).median().to_numpy()
+        cr = np.flatnonzero((np.sign(sm[1:]) != np.sign(sm[:-1])) & (np.abs(sm[1:]) < 1.0) & (np.abs(sm[:-1]) < 1.0)
+                            & (np.diff(fr[ii]) <= 5 * step))
+        best = None
+        for c in cr:                               # 교차 전후로 같은 쪽에 머문 프레임 수 + 깊이가 큰 교차
+            b, a_ = sm[max(0, c - 4):c + 1], sm[c + 1:c + 6]
+            nb, na = int(np.sum(np.sign(b) == np.sign(sm[c]))), int(np.sum(np.sign(a_) == np.sign(sm[c + 1])))
+            q = min(nb, na) + min(np.abs(b).max(), np.abs(a_).max())
+            if best is None or q > best[0]:
+                best = (q, c, nb, na, np.abs(b).max(), np.abs(a_).max())
+        if best:
+            k = ii[best[1]]
+            r.update(cross_frame=int(fr[ii[best[1] + 1]]), cross_dir='R' if sm[best[1] + 1] > sm[best[1]] else 'L')
+        rows.append(dict(r, has_x=float(best is not None), n_x=len(cr), x_q=best[0] if best else 0, x_nb=best[2] if best else 0,
+                         x_na=best[3] if best else 0, x_db=best[4] if best else 0, x_da=best[5] if best else 0,
+                         s_min=np.abs(sm).min(), s_0=abs(sm[0]), s_1=abs(sm[-1]), s_rng=np.ptp(sm), s_net=abs(sm[-1] - sm[0]),
+                         flip=float(np.sign(np.median(sm[:3])) != np.sign(np.median(sm[-3:]))), slope=np.nanmedian(slope),
+                         bwx=w[k] / W, y2x=y2[k] / H))
+    return pd.DataFrame(rows, columns=['id', 'cross_frame', 'cross_dir'] + SOLID_FEATURES)
+
+
+TRACK_FEATURES = ['has_e'] + ['e_' + c for c in LANE_FEATURES] + SOLID_FEATURES
+
+
+def lane_tracks(ev, d_all, t, meta):
+    """궤적 단위 후보 표: 실선 특징 + 그 궤적의 가로 이동 후보(find_events) 중 이동이 가장 큰 것의 특징.
+    후보 = 가로 이동 후보가 있거나 실선을 넘은 궤적. ev_idx = 그 이동 후보의 ev 행 번호 (없으면 -1)"""
+    x = solid_tracks(d_all, t, meta)
+    if len(ev):
+        f = lane_features(ev, t, meta).add_prefix('e_').assign(id=ev.id.to_numpy(), ev_idx=ev.index, has_e=1.0)
+        f = f.sort_values('e_shift').drop_duplicates('id', keep='last')
+        x = x.merge(f, on='id', how='left')
+    x = x.reindex(columns=list(x.columns) + [c for c in TRACK_FEATURES + ['ev_idx'] if c not in x], fill_value=np.nan)
+    x['has_e'], x['ev_idx'] = x.has_e.fillna(0), x.ev_idx.fillna(-1).astype(int)
+    return x[(x.has_e > 0) | (x.has_x > 0)].reset_index(drop=True)
+
+
+def lane_scores(x, cfg=CFG):
     m = _model(cfg['lane_model'])
-    return rl_score(lane_features(ev, t, meta)[m['features']].fillna(0).to_numpy(float), m)
+    return rl_score(x[m['features']].fillna(0).to_numpy(float), m)
+
+
+def lane_events(ev, x, t, meta, cfg=CFG):
+    """기준 이상 궤적 → 깜빡이 판정용 이벤트. 가로 이동 후보가 있으면 그것을, 없으면 실선을 넘은 순간으로 만듦"""
+    fps, T, rows = meta['fps'], int(cfg['half_win_sec'] * meta['fps']), []
+    for _, r in x[x.score >= cfg['lane_threshold']].iterrows():
+        if r.ev_idx >= 0:
+            e = ev.loc[r.ev_idx].to_dict()
+        else:
+            f = int(r.cross_frame)
+            g = t[t.id == r.id]
+            near = g.iloc[(g.frame - f).abs().argsort()[:1]] if len(g) else g
+            b, a_ = g[g.frame.between(f - T, f)].ds, g[g.frame.between(f, f + T)].ds
+            e = dict(id=int(r.id), seg=int(near.seg.iloc[0]) if len(near) else 0, frame=f, sec=round(f / fps, 1),
+                     start=max(0, f - T), end=f + T, d_before=round(float(b.median()), 2) if len(b) else np.nan,
+                     d_after=round(float(a_.median()), 2) if len(a_) else np.nan, shift=np.nan, dir=r.cross_dir, ego=False)
+        rows.append(dict(e, score=r.score))
+    return pd.DataFrame(rows)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1161,7 +1353,8 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
     key = (os.path.abspath(video), os.path.getsize(video), os.path.basename(cfg['yolo_weights']), cfg['conf'],
            cfg['imgsz'], cfg['roi_top'], cfg['roi_bot'], cfg['lane_alpha'], cfg['tracker'], str(cfg['tracker_args']), cfg['track_match_scale'],
            cfg['light_scan_conf'], cfg['light_conf'],
-           os.path.getmtime(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else 'hsv', 'bg1')
+           os.path.getmtime(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else 'hsv', 'bg1',
+           os.path.getmtime(cfg['lane_seg']) if cfg['lane_seg'] and os.path.exists(cfg['lane_seg']) else 'noseg')
     hit = os.path.exists(cache) and pd.read_pickle(cache)
     if hit and hit[0] == key:
         log('1/3 이전 스캔 결과 재사용 (scan.pkl)')
@@ -1176,12 +1369,13 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
     ego = ego_lane_changes(lanes_raw, meta, cfg)
     log('2/3 차선 변경·깜빡이 판정 중')
     ev = find_events(t, meta, ego, cfg)
-    if len(ev):
-        ev['score'] = lane_scores(ev, t, meta, cfg).round(3)
-    res = judge(df, ev[ev.score >= cfg['lane_threshold']], meta, cfg) if len(ev) else pd.DataFrame()
+    x = lane_tracks(ev, d_all, t, meta)
+    x['score'] = lane_scores(x, cfg).round(3) if len(x) else []
+    sel = lane_events(ev, x, t, meta, cfg)
+    res = judge(df, sel, meta, cfg) if len(sel) else pd.DataFrame()
     d_all.to_csv(os.path.join(out_dir, 'tracks.csv'), index=False)
-    if len(ev):
-        ev.to_csv(os.path.join(out_dir, 'candidates.csv'), index=False)   # 채점 기준 미달 후보 포함
+    if len(x):
+        x.to_csv(os.path.join(out_dir, 'candidates.csv'), index=False)    # 궤적별 후보 점수 (기준 미달 포함)
     rl_all, rl = red_light_events(df, meta, cfg)
     rl_all.to_csv(os.path.join(out_dir, 'red_light_scores.csv'), index=False)   # 차량별 신호위반 점수 (위반 아닌 차 포함)
     pd.DataFrame(dict(state=rl['state'], line_y=rl['line'])).rename_axis('frame').to_csv(
