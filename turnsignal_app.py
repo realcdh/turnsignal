@@ -56,6 +56,7 @@ CFG = dict(
     tracker='bytetrack',
     tracker_args=dict(match_thresh=0.9, new_track_thresh=0.15, track_high_thresh=0.15),   # 저fps·빠른 이륜차: 프레임 간 박스가 덜 겹쳐도(IoU 0.1) 같은 차로 이음. AI Hub 5fps 표본 검출 15% → 23%
     track_buffer_sec=3.0,
+    rider_merge=os.environ.get('TS_RIDER', '0') == '1',   # 사람(탑승자) 박스를 이륜차 박스에 합쳐 추적 (시험 중)
     track_match_scale=2.0,     # 짝지을 때 박스를 이 배율로 키워 IoU 계산 (5fps 기준, fps 가 높으면 비례해 1 에 가깝게).
                                # 5fps 에서 빠른 이륜차는 프레임 사이 박스가 안 겹쳐 궤적이 안 생김. 놓친 이륜차 추적 26% → 52%,
                                # 신호위반 교차검증 57% → 61% (보류셋 71% 유지, 오탐 감소)
@@ -84,6 +85,7 @@ CFG = dict(
     #   → 흰 실선 분할(lane_seg.pt)로 실선을 넘은 궤적도 후보, 궤적 단위 채점 87% (다른 차 궤적 10/100클립, 위반 없는 클립 오신고 8.8% 이하)
     lane_model=os.path.join(HERE, 'lane_model.json'), lane_threshold=0.47,
     lane_seg=os.path.join(HERE, 'lane_seg.pt'),   # 흰 실선 분할 U-Net (train_lane_seg.py). 파일이 없으면 가로 이동 후보만
+    geo_seg=os.path.join(HERE, 'geo_seg.pt'),     # 교차로·횡단보도·정지선 분할 U-Net (train_geo_seg.py). 없으면 신호위반 지오 특징이 0
     ego_pad_sec=3.0,           # 내 차 차로 변경 전후 이 시간 동안 이벤트 무시
     ego_follow_ratio=0.6,      # 다른 차들이 같은 방향으로 이 비율 이상 같이 움직이면 내 차 이동으로 판단
     # 깜빡이
@@ -107,6 +109,8 @@ CFG = dict(
     #   AI Hub 신호위반 2019클립 + 정상(진로변경) 1375클립. 시험 보류셋(448클립, 학습·기준값 선택에 안 씀): 검출 71%, 다른 차 10대/100클립, 정상 오탐 0/114
     #   교차검증(보류셋 제외): 검출 61%, 다른 차 10대/100클립, 정상 클립 오탐 1.9%
     rl_model=os.path.join(HERE, 'rl_model.json'), rl_threshold=0.63,   # 봉인 시험셋을 빼고 교차검증에서, 이전 오탐 수준(다른 차 10대/100클립·정상 2%) 안에서 검출 최대
+    rl_top_threshold=1.0,      # 빨간불 구간의 1등 차는 이 점수만 넘어도 위반 (빨간 3구 신호등이 rl_top_min_red3 개 이상 보일 때). 1.0 = 끔
+    rl_top_min_red3=1.0, rl_phase_gap_sec=3.0,   # 빨간불 구간: 이 시간 이하로 끊긴 빨간불은 한 구간
     rl_min_red_sec=0.3,        # 이 시간 넘게 빨간불이 겹친 움직임만
     rl_win_sec=12.0, rl_win_step_sec=3.0,   # 긴 궤적은 이 길이 구간으로 나눠 채점 (학습 클립 길이 5~12초)
     rl_min_h_ratio=0.02,       # 화면 높이의 이 비율보다 낮은 박스 제외 (신호등·표지판을 차로 오인한 것)
@@ -283,8 +287,8 @@ class LightClassifier:
 SEG_W, SEG_H = 640, 360        # 실선 분할 입력 크기
 
 
-def solid_net():
-    """흰 실선 분할 U-Net (약 190만 파라미터, train_lane_seg.py 로 학습). 입력 RGB 0~1, 높이·너비 16의 배수"""
+def solid_net(out=1):
+    """흰 실선 분할 U-Net (약 190만 파라미터, train_lane_seg.py 로 학습. out = 출력 채널 수, train_geo_seg.py 는 3). 입력 RGB 0~1, 높이·너비 16의 배수"""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -299,7 +303,7 @@ def solid_net():
             s.enc = nn.ModuleList([cb(3 if i == 0 else ch[i - 1], c) for i, c in enumerate(ch)])
             s.up = nn.ModuleList([nn.ConvTranspose2d(ch[i + 1], ch[i], 2, 2) for i in range(len(ch) - 1)])
             s.dec = nn.ModuleList([cb(ch[i] * 2, ch[i]) for i in range(len(ch) - 1)])
-            s.out = nn.Conv2d(ch[0], 1, 1)
+            s.out = nn.Conv2d(ch[0], out, 1)
             s.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
             s.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
@@ -334,11 +338,26 @@ def mask_lines(prob, W, H, thr=0.5, min_area=150):
     return out
 
 
+def mask_cols(prob, thr=0.5, min_area=100):
+    """지오 확률 맵 (3, SEG_H, SEG_W) → (3, 2, 64) float16: 채널마다 면적 min_area px 미만 연결요소를 지운 마스크의
+    가로 64칸별 최상단·최하단 y / H, 없으면 nan"""
+    out = np.full((3, 2, 64), np.nan, np.float16)
+    for c in range(3):
+        n, lab, st, _ = cv2.connectedComponentsWithStats((prob[c] > thr).astype(np.uint8), connectivity=8)
+        keep = np.zeros(n, bool)
+        keep[1:] = st[1:, cv2.CC_STAT_AREA] >= min_area
+        col = keep[lab].reshape(SEG_H, 64, SEG_W // 64).any(2)             # (H, 64)
+        ok = col.any(0)
+        out[c, 0, ok] = col.argmax(0)[ok] / SEG_H
+        out[c, 1, ok] = (SEG_H - 1 - col[::-1].argmax(0)[ok]) / SEG_H
+    return out
+
+
 class SolidSeg:
-    """프레임 묶음 → 프레임별 실선 폴리라인"""
-    def __init__(self, path):
+    """프레임 묶음 → 프레임별 실선 폴리라인. out=3 이면 지오 분할(교차로·횡단보도·정지선) → 프레임별 mask_cols"""
+    def __init__(self, path, out=1):
         import torch
-        self.torch, self.dev, self.net = torch, _device(), solid_net()
+        self.torch, self.dev, self.net, self.out = torch, _device(), solid_net(out), out
         self.net.load_state_dict(torch.load(path, map_location='cpu'))
         self.net.to(self.dev).eval()
 
@@ -347,8 +366,8 @@ class SolidSeg:
             return []
         x = self.torch.from_numpy(np.stack([seg_input(f) for f in frames])).to(self.dev).permute(0, 3, 1, 2).float() / 255
         with self.torch.no_grad():
-            p = self.torch.sigmoid(self.net(x))[:, 0, :SEG_H].cpu().numpy()
-        return [mask_lines(q, W, H) for q in p]
+            p = self.torch.sigmoid(self.net(x))[:, :, :SEG_H].cpu().numpy()
+        return [mask_lines(q[0], W, H) for q in p] if self.out == 1 else [mask_cols(q) for q in p]
 
 
 def light_aspect(box):
@@ -380,7 +399,11 @@ def select_light(lights, cfg=CFG):
     lit = [L for L in c if L[4] != 'UNKNOWN']
     multi = [L for L in lit if light_aspect(L[:4]) >= cfg['rl_lamp_aspect']]
     pool = multi or lit or c
-    return max(pool, key=lambda L: lamp_size_px(L[:4], cfg)) if pool else None
+    ch = max(pool, key=lambda L: lamp_size_px(L[:4], cfg)) if pool else None
+    red = [L for L in c if L[4] == 'RED']        # 빨강 우선: 야간에 가로등·번짐을 기준으로 골라 빨간불을 놓치던 것.
+    if red and (ch is None or ch[4] != 'RED') and len(red) > sum(L[4] == 'GREEN' for L in multi):   # 초록 3구가 더 많으면 그대로
+        return max(red, key=lambda L: lamp_size_px(L[:4], cfg))
+    return ch
 
 
 def content_area(frame, thr=40):
@@ -507,6 +530,20 @@ def _device():
     return 'mps' if torch.backends.mps.is_available() else 'cpu'
 
 
+def _merge_riders(b):
+    """탑승자(사람) 박스를 아래쪽이 겹치는 이륜차 박스에 합치고 사람 박스는 버림 (보행자는 추적 안 함)"""
+    from ultralytics.engine.results import Boxes
+    d = b.data.copy()
+    cls = d[:, -1]
+    for m in np.flatnonzero(cls == 3):
+        x1, y1, x2, y2 = d[m, :4]
+        for p in np.flatnonzero(cls == 0):
+            px1, py1, px2, py2 = d[p, :4]
+            if x1 <= (px1 + px2) / 2 <= x2 and y1 <= py2 <= y2 + 0.2 * (y2 - y1):
+                d[m, :4] = min(x1, px1), min(y1, py1), max(x2, px2), max(y2, py2)
+    return Boxes(d[cls != 0], b.orig_shape)
+
+
 def scan_video(video, out_dir, cfg=CFG, progress=None):
     """차량·신호등을 모델 1개로 한 번에 탐지하고 차량만 추적기에 넣음.
     탐지 임계값(conf)을 추적기의 약한 탐지 기준(track_low_thresh)까지 내려 줘야
@@ -519,10 +556,18 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
     bg, step, meta['bg'] = BgMotion(), bg_step(meta['fps']), {}
     cnn = LightClassifier(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else None
     seg = SolidSeg(cfg['lane_seg']) if cfg['lane_seg'] and os.path.exists(cfg['lane_seg']) else None
-    meta['solid'], seg_buf = {}, []
+    geo = SolidSeg(cfg['geo_seg'], 3) if cfg.get('geo_seg') and os.path.exists(cfg['geo_seg']) else None
+    meta['solid'], meta['geo'], seg_buf = {}, {}, []
+
+    def flush(buf):
+        fs, ks = [f for _, f in buf], [k for k, _ in buf]
+        if seg:
+            meta['solid'].update(zip(ks, seg(fs, meta['W'], meta['H'])))
+        if geo:
+            meta['geo'].update(zip(ks, geo(fs, meta['W'], meta['H'])))
     lc = cfg['light_class']
     results = YOLO(cfg['yolo_weights']).predict(
-        source=video, classes=cfg['classes'] + [lc], conf=min(cfg['conf'], cfg['light_scan_conf']),
+        source=video, classes=cfg['classes'] + ([0] if cfg['rider_merge'] else []) + [lc], conf=min(cfg['conf'], cfg['light_scan_conf']),
         imgsz=cfg['imgsz'], device=_device(), stream=True, verbose=False)
     a = cfg['lane_alpha']
     for i, r in enumerate(results):
@@ -537,15 +582,16 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
         n_row = len(rows)
         b = r.boxes.cpu().numpy()
         is_light = b.cls == lc
-        for t in tracker.update(b[~is_light & (b.conf >= cfg['conf'])], frame):
+        veh = b[~is_light & (b.conf >= cfg['conf'])]
+        for t in tracker.update(_merge_riders(veh) if cfg['rider_merge'] else veh, frame):
             box = t[:4].tolist()
             rows.append((i, int(t[4]), int(t[6]), *box, *amber_sides(frame, box)))
         if i % step == 0:
             meta['bg'][i] = bg.update(frame, [r_[3:7] for r_ in rows[n_row:]])
-            if seg:                                # 실선 분할도 5Hz 로 (학습 영상과 같은 간격), 16장씩 묶어 실행
+            if seg or geo:                         # 실선·지오 분할도 5Hz 로 (학습 영상과 같은 간격), 16장씩 묶어 실행
                 seg_buf.append((i, frame))
                 if len(seg_buf) == 16:
-                    meta['solid'].update(zip([k for k, _ in seg_buf], seg([f for _, f in seg_buf], meta['W'], meta['H'])))
+                    flush(seg_buf)
                     seg_buf = []
         lb = [[max(0, int(round(v))) for v in box] for box in b.xyxy[is_light].tolist()]
         lc_ = b.conf[is_light].tolist()
@@ -557,8 +603,8 @@ def scan_video(video, out_dir, cfg=CFG, progress=None):
             lights.append((i, x1, y1, x2, y2, state, round(cf, 3)))
         if progress and i % 25 == 0:
             progress(min(i / max(meta['n'], 1), 1.0))
-    if seg and seg_buf:
-        meta['solid'].update(zip([k for k, _ in seg_buf], seg([f for _, f in seg_buf], meta['W'], meta['H'])))
+    if seg_buf:
+        flush(seg_buf)
     meta['n'] = len(raw)
     df = pd.DataFrame(rows, columns=['frame', 'id', 'cls', 'x1', 'y1', 'x2', 'y2', 'L', 'R'])
     meta['lights'] = pd.DataFrame(lights, columns=['frame', 'x1', 'y1', 'x2', 'y2', 'state', 'conf'])
@@ -913,7 +959,7 @@ def signal_timeline(lights, meta, cfg=CFG):
         else:
             miss_s = 0
             hist = (hist + [obs])[-k:]
-            s = max(set(hist), key=hist.count)
+            s = max(reversed(hist), key=hist.count)    # 동률이면 최근 관측 (set 순서는 실행마다 달라짐)
         tol = 3                                    # 화면 가장자리에 잘린 신호등은 라인 기준에서 제외
         ok = ch is not None and ch[0] > area[0] + tol and ch[1] > area[1] + tol and ch[2] < area[2] - tol
         if ok:
@@ -1043,6 +1089,44 @@ def _window_feats(g, rl, meta):
     return r, peak
 
 
+GEO_V, GEO_IN = ['ri', 'rc', 'rct', 'rs'], ['in', 'cw']   # 교차로 아래끝·횡단보도 아래/위끝·정지선 대비 차 바닥 위치, 교차로·횡단보도 안
+GEO_FEATURES = ([f'{n}_{s}' for n in GEO_V for s in ('frac', '0', '1', 'min', 'max', 'r0', 'r1', 'xr')]
+                + [f'{n}_{s}' for n in GEO_IN for s in ('m', '0', '1', 'rm', 'enter_r')])
+
+
+def _geo_feats(g, rl, meta):
+    """meta['geo'] = {프레임: (3, 2, 64) 교차로·횡단보도·정지선 마스크의 가로 64칸별 위·아래 끝 y/H} 로 본 차 바닥의 위치 특징"""
+    geo, W, H = meta.get('geo') or {}, meta['W'], meta['H']
+    ks, tol = np.array(sorted(geo)), 2 * bg_step(meta['fps'])
+    f = g.frame.to_numpy(int); y2 = g.y2.to_numpy(); h = (g.y2 - g.y1).to_numpy()
+    col = np.clip(((g.x1 + g.x2) / 2 / W * 64).to_numpy().astype(int), 0, 63)
+    red = np.array([rl['state'][i] == 'RED' for i in f])
+    V, IN = np.full((len(f), 4), np.nan), np.full((len(f), 2), np.nan)
+    for k in range(len(f) if len(ks) else 0):
+        n = ks[np.abs(ks - f[k]).argmin()]
+        if abs(n - f[k]) > tol:
+            continue
+        P = geo[n].astype(float) * H
+        s = P[2].mean(0)                           # 정지선: 그 칸이 비면 6칸 안의 가장 가까운 칸
+        ok = np.flatnonzero(np.isfinite(s))
+        sj = s[ok[np.abs(ok - col[k]).argmin()]] if len(ok) and np.abs(ok - col[k]).min() <= 6 else np.nan
+        V[k] = np.clip((y2[k] - np.array([P[0, 1, col[k]], P[1, 1, col[k]], P[1, 0, col[k]], sj])) / h[k], -30, 30)
+        IN[k] = [float(P[c, 0, col[k]] <= y2[k] <= P[c, 1, col[k]]) for c in (0, 1)]
+    o = {}
+    for nm, v in zip(GEO_V, V.T):
+        ok = np.isfinite(v); vo, vr = v[ok], v[ok & red]
+        o.update({nm + '_frac': ok.mean(), nm + '_0': vo[0] if len(vo) else 0, nm + '_1': vo[-1] if len(vo) else 0,
+                  nm + '_min': vo.min() if len(vo) else 0, nm + '_max': vo.max() if len(vo) else 0,
+                  nm + '_r0': vr[0] if len(vr) else 0, nm + '_r1': vr[-1] if len(vr) else 0,
+                  nm + '_xr': float(len(vr) > 1 and vr[0] > 0 and vr.min() < 0)})   # 빨간불 동안 경계를 넘음
+    for nm, v in zip(GEO_IN, IN.T):
+        ok = np.isfinite(v); vo, vr = v[ok], v[ok & red]
+        o.update({nm + '_m': vo.mean() if len(vo) else 0, nm + '_0': vo[0] if len(vo) else 0,
+                  nm + '_1': vo[-1] if len(vo) else 0, nm + '_rm': vr.mean() if len(vr) else 0,
+                  nm + '_enter_r': float(len(vr) > 1 and vr[0] == 0 and vr.max() == 1)})
+    return o
+
+
 def track_features(df, meta, rl, cfg=CFG):
     """차량 궤적별 신호위반 판정용 특징. 긴 궤적은 rl_win_sec 구간으로 나눠 구간마다 계산 (학습 클립 길이와 맞춤)"""
     fps, W, H = meta['fps'], meta['W'], meta['H']
@@ -1052,6 +1136,7 @@ def track_features(df, meta, rl, cfg=CFG):
     df = df[df.frame % bg_step(fps) == 0]          # 5Hz 로 솎음
     win, step = int(cfg['rl_win_sec'] * fps), max(1, int(cfg['rl_win_step_sec'] * fps))
     inv, rows, ctx = bg_inverse_steps(meta), [], []
+    red3, phase = red_lamps(meta, cfg), red_phases(rl['state'], fps, cfg)
     for tid, g in df.groupby('id'):
         f0, f1 = int(g.frame.iloc[0]), int(g.frame.iloc[-1])
         starts = list(range(f0, max(f0, f1 - win) + 1, step))
@@ -1063,7 +1148,11 @@ def track_features(df, meta, rl, cfg=CFG):
                 continue
             r, peak = _window_feats(gg, rl, meta)
             r2, c = _motion_feats(gg, rl, meta, inv)
-            rows.append(dict(id=int(tid), frame=peak, start=s, end=s + win, cls=int(g.cls.iloc[0]), **r, **r2))
+            fr = gg.frame.to_numpy(int)
+            fr = fr[np.array([rl['state'][i] == 'RED' for i in fr], bool)]
+            ph = np.bincount(phase[fr] + 1).argmax() - 1 if len(fr) else -1
+            rows.append(dict(id=int(tid), frame=peak, start=s, end=s + win, cls=int(g.cls.iloc[0]), **r, **r2,
+                             **_geo_feats(gg, rl, meta), red3=red3[fr].mean() if len(fr) else 0., phase=ph))
             ctx.append((gg.frame.iloc[0], gg.frame.iloc[-1], tid, r['dy_all'], *c))
     t = pd.DataFrame(rows)
     if len(t):   # 같은 시간대(실제 관측 프레임이 겹침) 다른 차들과 비교. 같은 차의 다른 구간은 제외
@@ -1077,6 +1166,36 @@ def track_features(df, meta, rl, cfg=CFG):
                             v_rank=np.mean(K[o, 4] < K[i, 4]) if m else .5))
         t = pd.concat([t, pd.DataFrame(add)], axis=1)
     return t
+
+
+def red_lamps(meta, cfg=CFG):
+    """프레임별 보이는 빨간 3구(이상) 신호등 수"""
+    n, L = np.zeros(meta['n']), meta.get('lights', pd.DataFrame())
+    if len(L):
+        L = L[(L.conf >= cfg['light_conf']) & (L.state == 'RED') & (L.frame < meta['n'])]
+        L = L[[light_aspect(b) >= cfg['rl_lamp_aspect'] for b in L[['x1', 'y1', 'x2', 'y2']].to_numpy()]]
+        np.add.at(n, L.frame.to_numpy(int), 1)
+    return n
+
+
+def red_phases(state, fps, cfg=CFG):
+    """프레임별 빨간불 구간 번호 (빨간불 아님 = -1). rl_phase_gap_sec 이하로 끊긴 빨간불은 같은 구간"""
+    out, k, last = np.full(len(state), -1), -1, -10 ** 9
+    for i, s in enumerate(state):
+        if s == 'RED':
+            if i - last > cfg['rl_phase_gap_sec'] * fps:
+                k += 1
+            out[i], last = k, i
+    return out
+
+
+def rl_decide(t, cfg=CFG, by=('phase',)):
+    """행별 위반 여부. t: score·ok(빨간불 게이트)·red3·phase 열. 점수 ≥ rl_threshold, 또는
+    빨간불 구간(by)에서 게이트 통과 차 중 1등이고 점수 ≥ rl_top_threshold 이며 빨간 3구가 보임"""
+    s = t.score.where(t.ok, -1.0)
+    top = s >= s.groupby([t[c] for c in by]).transform('max')
+    return (t.ok & (t.score >= cfg['rl_threshold'])) | (t.ok & top & (t.phase >= 0) & (t.score >= cfg['rl_top_threshold'])
+                                                       & (t.red3 >= cfg['rl_top_min_red3']))
 
 
 def rl_score(X, model):
@@ -1115,8 +1234,8 @@ def red_light_events(df, meta, cfg=CFG):
     m = _model(cfg['rl_model'])
     t['score'] = rl_score(t[m['features']].fillna(0).to_numpy(float), m)
     t['ok'] = t.dur_red > cfg['rl_min_red_sec']    # 빨간불 조건을 먼저 보고, 통과한 구간 중 최고 점수
-    t = t.sort_values(['ok', 'score'], ascending=False).drop_duplicates('id')
-    t['violation'] = t.ok & (t.score >= cfg['rl_threshold'])
+    t['violation'] = rl_decide(t, cfg)
+    t = t.sort_values(['violation', 'ok', 'score'], ascending=False).drop_duplicates('id')
     ev = pd.DataFrame(dict(id=t.id, frame=t.frame, sec=(t.frame / fps).round(2), cls=t.cls,
                            signal=[state[i] for i in t.frame], line_y=[round(float(line[i]), 1) for i in t.frame],
                            score=t.score.round(3), violation=t.violation.astype(bool), rule='model'))
@@ -1354,7 +1473,9 @@ def run(video, out_dir, cfg=CFG, progress=None, debug=False, log=None):
            cfg['imgsz'], cfg['roi_top'], cfg['roi_bot'], cfg['lane_alpha'], cfg['tracker'], str(cfg['tracker_args']), cfg['track_match_scale'],
            cfg['light_scan_conf'], cfg['light_conf'],
            os.path.getmtime(cfg['light_cnn']) if cfg['light_cnn'] and os.path.exists(cfg['light_cnn']) else 'hsv', 'bg1',
-           os.path.getmtime(cfg['lane_seg']) if cfg['lane_seg'] and os.path.exists(cfg['lane_seg']) else 'noseg')
+           os.path.getmtime(cfg['lane_seg']) if cfg['lane_seg'] and os.path.exists(cfg['lane_seg']) else 'noseg',
+           *([os.path.getmtime(cfg['geo_seg'])] if cfg.get('geo_seg') and os.path.exists(cfg['geo_seg']) else []),
+           *(['rider'] if cfg['rider_merge'] else []))
     hit = os.path.exists(cache) and pd.read_pickle(cache)
     if hit and hit[0] == key:
         log('1/3 이전 스캔 결과 재사용 (scan.pkl)')
