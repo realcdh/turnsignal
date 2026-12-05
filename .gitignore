@@ -8,3 +8,9 @@
 !실행_windows.bat
 !aihub/
 !aihub/untar_stream.py
+!rl_model.json
+!lane_model.json
+!light_cnn.pt
+!lane_seg.pt
+seg_data/
+geo_data/

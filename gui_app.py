@@ -7,7 +7,7 @@
 분석 엔진은 turnsignal_app.py. 같은 영상은 스캔 결과(scan.pkl)를 재사용하므로
 '바운딩박스 표시'만 바꿔 다시 누르면 클립만 새로 만듦 (수 초~수십 초).
 
-프로젝트 폴더만 있으면 실행됨 (다운로드 없음): 모델 yolo11n.pt·yolo11s.pt, 예시 영상 samples/*.mp4 포함
+프로젝트 폴더만 있으면 실행됨 (다운로드 없음): 모델 yolo11s.pt·rl_model.json, 예시 영상 samples/*.mp4 포함
 """
 import argparse
 import glob
