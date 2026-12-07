@@ -1,0 +1,8 @@
+*
+!requirements.txt
+!turnsignal_app.py
+!review-app/**
+review-app/**/node_modules
+review-app/**/dist
+review-app/**/__pycache__
+review-app/backend/data

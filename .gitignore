@@ -8,3 +8,13 @@
 !실행_windows.bat
 !aihub/
 !aihub/untar_stream.py
+!rl_model.json
+!lane_model.json
+!light_cnn.pt
+!lane_seg.pt
+seg_data/
+geo_data/
+
+# 공무원용 검토 대시보드 (Vite + FastAPI)
+!review-app/
+!review-app/**

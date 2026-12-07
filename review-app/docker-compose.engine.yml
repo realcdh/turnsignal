@@ -1,0 +1,6 @@
+# 모델 파일은 저장소 루트에 받아 둔 것을 연결
+services:
+  app:
+    volumes:
+      - ../yolo11n.pt:/app/engine/yolo11n.pt:ro
+      - ../yolo11s.pt:/app/engine/yolo11s.pt:ro
